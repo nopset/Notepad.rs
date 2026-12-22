@@ -1,7 +1,11 @@
 //! Finding text. The search runs on its own thread, over a copy of the rope that shares its memory,
 //! so the window goes on working while a very long file is searched.
 
-use regex_automata::{Anchored, Input, meta::Regex};
+use crate::{
+    load::{free_memory, has_memory_for},
+    text::Builder,
+};
+use regex_automata::{Anchored, Input, PatternID, meta::Regex};
 use regex_syntax::{
     ParserBuilder,
     hir::{Class, ClassBytes, ClassBytesRange, ClassUnicode, ClassUnicodeRange, Hir, HirKind, Look},
@@ -34,7 +38,7 @@ enum Reach {
     Bytes(usize),
     /// Matches stay inside a line.
     Line,
-    /// The expression names line endings, so a match may be anywhere.
+    /// The expression names line endings, and a match may have any number of them.
     All,
 }
 
@@ -63,9 +67,14 @@ pub struct Found {
     pub wrapped: bool,
 }
 
-/// The search was given up for a newer one.
+/// Why there is no answer.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Stopped;
+pub enum Stopped {
+    /// There is a newer question.
+    Old,
+    /// There is no memory for a copy of the text.
+    TooLarge,
+}
 
 /// A match and the text around it.
 struct Match<'a> {
@@ -98,15 +107,15 @@ impl Query {
             .build()
             .parse(expression)
             .ok()?;
-        let reach = if names_line_ending(&hir) {
-            Reach::All
-        } else {
+        let any_place = names_line_ending(&hir);
+        if !any_place {
             hir = without_line_endings(hir);
-            let properties = hir.properties();
-            match (properties.minimum_len(), properties.maximum_len()) {
-                (Some(1..), Some(longest @ ..=8192)) if properties.look_set().is_empty() => Reach::Bytes(longest),
-                _ => Reach::Line,
-            }
+        }
+        let properties = hir.properties();
+        let reach = match (properties.minimum_len(), properties.maximum_len()) {
+            (Some(1..), Some(longest @ ..=8192)) if properties.look_set().is_empty() => Reach::Bytes(longest),
+            _ if any_place => Reach::All,
+            _ => Reach::Line,
         };
         let config = Regex::config().nfa_size_limit(Some(2 << 20));
         let build = |hir: &Hir| Regex::builder().configure(config.clone()).build_from_hir(hir).ok();
@@ -143,11 +152,17 @@ impl Query {
         };
         let mut chunks = text.byte_slice(base..).chunks();
         let mut block = String::new();
+        if self.reach == Reach::All {
+            if !has_memory_for(text.len_bytes() as u64) {
+                return Err(Stopped::TooLarge);
+            }
+            block.reserve_exact(text.len_bytes());
+        }
         // Where the next search starts, in the block, and the end of the last match.
         let (mut from, mut end) = (range.start - base, None);
         loop {
             if stop() {
-                return Err(Stopped);
+                return Err(Stopped::Old);
             }
             // Matches that start before `limit` are whole and have all they need around them.
             let mut limit = None;
@@ -163,6 +178,11 @@ impl Query {
                     break;
                 };
                 let before = block.len();
+                // A line may have any size, and the block gets twice as large when it is full.
+                let twice = 2 * block.capacity();
+                if before + chunk.len() > block.capacity() && twice > 1 << 20 && !has_memory_for(twice as u64) {
+                    return Err(Stopped::TooLarge);
+                }
                 block.push_str(chunk);
                 match self.reach {
                     Reach::Bytes(longest) => limit = block.len().checked_sub(longest),
@@ -269,7 +289,7 @@ impl Query {
             }
             Reach::All => 0..text.len_bytes(),
         };
-        if end > whole.end {
+        if end > whole.end || (whole.len() > 1 << 20 && !has_memory_for(whole.len() as u64)) {
             return None;
         }
         let around = text.byte_slice(whole.clone()).to_string();
@@ -376,16 +396,18 @@ impl Query {
         let mut caret = text.char_to_byte(caret);
         let (mut count, mut first, mut last) = (0, 0, 0);
         let (mut added, mut taken) = (0, 0);
-        let (mut all, mut new) = (String::new(), String::new());
+        let (mut all, mut new) = (Builder::default(), String::new());
+        let room = free_memory() / 2;
+        let is_too_large = |all: &Builder| all.len() > LARGEST || all.copied() as u64 > room;
         self.scan(text, 0..text.len_bytes(), stop, |found| {
             self.expand(&found, with, &mut new);
             let found = found.range();
             if count == 0 {
                 first = found.start;
             } else {
-                all.extend(text.byte_slice(last..found.start).chunks());
+                all.share(text, last..found.start);
             }
-            all.push_str(&new);
+            all.push(&new);
             if found.end <= caret {
                 added += new.len();
                 taken += found.len();
@@ -395,7 +417,7 @@ impl Query {
             last = found.end;
             count += 1;
             // Each match may be replaced by many times its size.
-            if all.len() > LARGEST {
+            if is_too_large(&all) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -404,28 +426,33 @@ impl Query {
         if count == 0 {
             return Ok(None);
         }
-        let too_large = all.len() > LARGEST;
+        let (too_large, copied) = (is_too_large(&all), all.copied());
+        let all = all.finish();
         // The caret is after `first` whenever something before it was replaced.
         let caret = caret + added - taken;
         let caret = if caret <= first {
             text.byte_to_char(caret)
-        } else if caret - first <= all.len() {
-            text.byte_to_char(first) + all[..caret - first].chars().count()
+        } else if caret - first <= all.len_bytes() {
+            text.byte_to_char(first) + all.byte_to_char(caret - first)
         } else {
             text.byte_to_char(first)
-                + all.chars().count()
-                + text.byte_slice(last..caret - all.len() - first + last).len_chars()
+                + all.len_chars()
+                + text
+                    .byte_slice(last..caret - all.len_bytes() - first + last)
+                    .len_chars()
         };
         Ok(Some(Replaced {
             count,
             range: text.byte_to_char(first)..text.byte_to_char(last),
             text: if too_large { None } else { Some(all) },
+            copied,
             caret,
         }))
     }
 
     /// Prepares the text that takes the place of the matches. In an expression, `$1` is what the
-    /// first group found, `$0` the whole match, and `\\n` and `\\t` are a new line and a tab.
+    /// first group found, `$0` the whole match, and `\\n` and `\\t` are a new line and a tab. Any
+    /// other `$` is itself, as in a price, and so is each `$$`.
     pub fn with(&self, text: &str, line_ending: &str) -> Replacement {
         let mut new = Replacement::default();
         if !self.options.regex {
@@ -443,13 +470,26 @@ impl Query {
                         _ => "\\",
                     });
                 }
-                ('$', Some('0'..='9')) => {
-                    // Without the braces, letters that follow would be part of the name.
-                    new.text.push_str("${");
-                    while let Some(digit) = chars.next_if(char::is_ascii_digit) {
-                        new.text.push(digit);
+                ('$', next) => {
+                    // With one group, `$10` is that group and a zero.
+                    let groups = self.regex.group_info().group_len(PatternID::ZERO);
+                    let mut group = None;
+                    while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
+                        let number = group.unwrap_or(0) * 10 + digit as usize;
+                        if number >= groups {
+                            break;
+                        }
+                        group = Some(number);
+                        chars.next();
                     }
-                    new.text.push('}');
+                    match group {
+                        // Without the braces, letters that follow would be part of the name.
+                        Some(group) => new.text.push_str(&format!("${{{group}}}")),
+                        None => new.text.push_str("$$"),
+                    }
+                    if next == Some('$') {
+                        chars.next();
+                    }
                 }
                 _ => new.text.push(c),
             }
@@ -527,7 +567,9 @@ pub struct Replaced {
     /// From the first match to the last, in characters.
     pub range: Range<usize>,
     /// What goes there, or None when it would be too large.
-    pub text: Option<String>,
+    pub text: Option<Rope>,
+    /// Bytes of it that are new. The others share the memory of the text that was there.
+    pub copied: usize,
     /// Where the caret is afterwards, at the same text as before.
     pub caret: usize,
 }
@@ -538,6 +580,7 @@ pub enum Answer {
     /// As `Query::count` gives them, for the match that was just found.
     Count(usize, usize),
     Replaced(Option<Replaced>),
+    TooLarge,
 }
 
 struct Job {
@@ -554,7 +597,7 @@ struct Job {
 impl Job {
     fn run(&self, stop: Stop, answer: &dyn Fn(Answer)) -> Result<(), Stopped> {
         if stop() {
-            return Err(Stopped);
+            return Err(Stopped::Old);
         }
         if let Some(with) = &self.replace {
             let caret = self.selection.end;
@@ -614,7 +657,10 @@ impl Finder {
                         let _ = send.send((job.number, answer));
                         wake();
                     };
-                    let _ = job.run(&|| newest.load(Ordering::Relaxed) != job.number, &answer);
+                    let stop = || newest.load(Ordering::Relaxed) != job.number;
+                    if job.run(&stop, &answer) == Err(Stopped::TooLarge) {
+                        answer(Answer::TooLarge);
+                    }
                     busy.fetch_sub(1, Ordering::Release);
                 }
             });
@@ -786,6 +832,9 @@ mod tests {
             "silvax, ana\ncostax, rui"
         );
         assert_eq!(replaced("a;b", ";", r"\n\t\\$$"), "a\r\n\t\\$b");
+        // Only what names a group is one.
+        assert_eq!(replaced("10", r"\d+", "US$ $0,00 R$ $00$x$"), "US$ 10,00 R$ 10$x$");
+        assert_eq!(replaced("ab", "(a)", "$10$2$01${1}$$1"), "a0$2a${1}$1b");
         assert_eq!(replaced("a\r\nb", "^", "- "), "- a\r\n- b");
         assert_eq!(replaced("a\n\n\nb", r"\n+", " "), "a b");
         let query = Query::new(r"\bfoo\b", REGEX).unwrap();
@@ -808,6 +857,8 @@ mod tests {
             "^",
             "x*",
             r"\n1",
+            r"\r\n\d",
+            r"\r\n\d+ ",
             "aaa",
         ];
         let mut body = String::new();
@@ -826,7 +877,7 @@ mod tests {
                         relaxed: None,
                         ..Query::new(expression, REGEX).unwrap()
                     };
-                    assert!(query.reach != Reach::All || expression.contains(r"\n"));
+                    assert_eq!(query.reach == Reach::All, expression == r"\r\n\d+ ");
                     assert_eq!(found, all(text, &whole), "{expression}");
                     assert!(found.len() > 100 && found.iter().all(|r| body.is_char_boundary(r.start)));
                     // Backwards from many places. Their distances to the edges are all different.

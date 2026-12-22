@@ -1,18 +1,22 @@
 //! Opening and saving with dialogs. The state is only held between dialogs.
 
 use super::{app, system, with};
-use notepad_rs::format::Encoding;
+use notepad_rs::{
+    format::{self, Encoding},
+    load::patient,
+    session::SHORT,
+};
+use ropey::Rope;
 use std::{
-    fs::OpenOptions,
-    io::{self, Write},
+    fs::{self, OpenOptions},
+    io::{self, BufWriter},
     path::Path,
 };
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 pub fn open(window: HWND) {
-    for path in system::ask_open(window) {
-        with(|app| app.open(&path));
-    }
+    let paths = system::ask_open(window);
+    with(|app| app.open(&paths));
 }
 
 pub fn save(window: HWND, ask: bool) {
@@ -23,7 +27,8 @@ pub fn save(window: HWND, ask: bool) {
     let Some((id, path, name, stamp)) = now else { return };
     let path = match path {
         Some(path) if !ask => {
-            let changed = stamp.is_some() && app::stamp(&path).is_some_and(|now| Some(now) != stamp);
+            // Also when there was no file and now there is one.
+            let changed = app::stamp(&path).is_some_and(|now| Some(now) != stamp);
             let question = format!("{name} was changed by another program.\n\nReplace it with the text of this tab?");
             if changed && !system::message(window, &question, MB_YESNO | MB_DEFBUTTON2) {
                 return;
@@ -35,33 +40,25 @@ pub fn save(window: HWND, ask: bool) {
             None => return,
         },
     };
-    let encode = |encoding: Option<Encoding>| {
-        with(|app| {
-            let doc = app.tabs.iter_mut().find(|tab| tab.id == id)?.doc.as_mut()?;
-            doc.encoding = encoding.unwrap_or(doc.encoding);
-            Some(doc.encode(doc.encoding))
-        })
-        .flatten()
+    let text = with(|app| {
+        let doc = app.tabs.iter().find(|tab| tab.id == id)?.doc.as_ref()?;
+        Some((doc.text().clone(), doc.revision(), doc.encoding))
+    });
+    let Some(Some((text, revision, mut encoding))) = text else {
+        return;
     };
-    let bytes = match encode(None) {
-        Some(Ok(bytes)) => bytes,
-        Some(Err(_)) => {
-            let question = "This file is ANSI, which cannot store some of the characters.\n\nSave it as UTF-8?";
-            if !system::message(window, question, MB_YESNO) {
-                return;
-            }
-            let Some(Ok(bytes)) = encode(Some(Encoding::Utf8)) else {
-                return;
-            };
-            bytes
+    if format::size(&text, encoding).is_err() {
+        let question = "This file is ANSI, which cannot store some of the characters.\n\nSave it as UTF-8?";
+        if !system::message(window, question, MB_YESNO) {
+            return;
         }
-        None => return,
-    };
+        encoding = Encoding::Utf8;
+    }
     // The text is kept first: if writing stops half way, it is still in the session.
     with(|app| app.keep_now());
-    match write(&path, &bytes) {
-        Ok(()) => {
-            with(|app| app.saved(id, path));
+    match write(&path, &text, encoding) {
+        Ok(stamp) => {
+            with(|app| app.saved(id, revision, path, encoding, stamp));
         }
         Err(error) => {
             let text = format!("{} could not be saved.\n\n{error}", path.display());
@@ -71,9 +68,24 @@ pub fn save(window: HWND, ask: bool) {
 }
 
 /// Writes over the file instead of replacing it, which keeps its permissions, links and attributes.
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-    file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    file.sync_all()
+/// Gives when it was changed.
+fn write(path: &Path, text: &Rope, encoding: Encoding) -> io::Result<Option<u64>> {
+    let size = format::size(text, encoding).map_err(io::Error::other)?;
+    let is_new = !path.exists();
+    let mut open = OpenOptions::new();
+    open.write(true).create(true).truncate(false);
+    let file = patient(&SHORT, || open.open(path))?;
+    // The size comes first. When there is no room for it, the file stays as it was.
+    if let Err(error) = patient(&SHORT, || file.set_len(size)) {
+        drop(file);
+        if is_new {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    let mut file = BufWriter::with_capacity(256 * 1024, file);
+    format::write(text, encoding, &mut file)?;
+    file.into_inner()?.sync_all()?;
+    // Some disks only decide the time when the file is closed.
+    Ok(app::stamp(path))
 }

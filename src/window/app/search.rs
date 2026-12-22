@@ -1,12 +1,12 @@
 //! Finding and replacing in the active tab. The panel only shows what is here.
 
-use super::{ANSWER, App, COUNT};
+use super::{ANSWER, App, COUNT, post};
 use notepad_rs::{
     document::{Kind, Selection},
     search::{Answer, Finder, Options, Query, Step},
 };
 use std::{ops::Range, sync::Arc, time::Duration};
-use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Nearly every answer is there before this, and the match shows together with the key press.
 const SOON: Duration = Duration::from_millis(10);
@@ -103,12 +103,10 @@ impl App {
     }
 
     fn finder(&mut self) -> &mut Finder {
-        let window = self.window.0 as usize;
-        self.search.finder.get_or_insert_with(|| {
-            Finder::new(move || unsafe {
-                let _ = PostMessageW(Some(HWND(window as _)), ANSWER, WPARAM(0), LPARAM(0));
-            })
-        })
+        let window = self.window;
+        self.search
+            .finder
+            .get_or_insert_with(|| Finder::new(post(window, ANSWER)))
     }
 
     fn ask(&mut self, step: Option<Step>) {
@@ -136,6 +134,10 @@ impl App {
         };
         match answer {
             Answer::Count(index, total) => self.search.count = Some((index, total)),
+            Answer::TooLarge => {
+                self.search.pending = None;
+                self.search.note = Some("Too large".to_owned());
+            }
             Answer::Found(None) => {
                 self.search.pending = None;
                 self.search.count = Some((0, 0));
@@ -219,7 +221,7 @@ impl App {
         let doc = self.doc();
         let with = query.with(with, doc.line_ending.as_str());
         if let Some(new) = query.replacement(doc.text(), range, &with) {
-            self.insert(&new, Kind::Other);
+            self.edit(|doc| Some(doc.insert_text(new.as_str().into(), Kind::Other)));
         }
         self.ask(Some(Step::Next));
     }

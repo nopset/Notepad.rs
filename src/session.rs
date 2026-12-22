@@ -4,7 +4,7 @@
 
 use crate::{
     format::{Encoding, LineEnding},
-    load::load_kept,
+    load::{load_kept, patient},
 };
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,13 @@ use std::{
 };
 
 const FILE: &str = "session.json";
+/// The extension of files that are not whole yet.
+const NEW: &str = "new";
 /// Larger ones only come from a damaged list.
 const LAST_ID: u64 = u64::MAX / 2;
+/// For files that another program has for a moment, in milliseconds.
+pub const SHORT: [u64; 4] = [10, 40, 150, 400];
+const LONG: [u64; 6] = [10, 40, 150, 400, 1000, 1500];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,7 +69,8 @@ impl Store {
     }
 
     pub fn load(&self) -> Session {
-        match fs::read(self.folder.join(FILE)) {
+        // Going on without the list would replace it.
+        match patient(&LONG, || fs::read(self.folder.join(FILE))) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(session) => self.complete(session),
                 Err(_) => self.recover(),
@@ -79,7 +85,8 @@ impl Store {
     fn complete(&self, mut session: Session) -> Session {
         let mut texts = HashSet::new();
         let mut names = HashSet::new();
-        let mut last = self.kept().map(|(id, _)| id).max().unwrap_or(0);
+        let kept: Vec<u64> = self.kept().map(|(id, _)| id).collect();
+        let mut last = kept.iter().copied().max().unwrap_or(0);
         let mut only_once = |tab: &Tab| !tab.unsaved || (tab.id <= LAST_ID && texts.insert(tab.id));
         session.tabs.retain(&mut only_once);
         session.closed.retain(&mut only_once);
@@ -98,7 +105,7 @@ impl Store {
                 names.insert(last);
             }
         }
-        let mut lost: Vec<u64> = self.kept().map(|(id, _)| id).filter(|id| !texts.contains(id)).collect();
+        let mut lost: Vec<u64> = kept.into_iter().filter(|id| !texts.contains(id)).collect();
         lost.sort_unstable();
         session.tabs.extend(lost.into_iter().map(recovered));
         session
@@ -119,13 +126,12 @@ impl Store {
         let entries = fs::read_dir(&self.folder).into_iter().flatten().flatten();
         entries.filter_map(|entry| {
             let path = entry.path();
-            let id = path.file_name()?.to_str()?.strip_suffix(".txt")?;
-            Some((id.parse().ok().filter(|id| *id <= LAST_ID)?, path))
+            Some((text_id(&path)?, path))
         })
     }
 
     pub fn text(&self, id: u64) -> io::Result<Rope> {
-        load_kept(&self.text_path(id))
+        patient(&SHORT, || load_kept(&self.text_path(id)))
     }
 
     fn text_path(&self, id: u64) -> PathBuf {
@@ -133,8 +139,9 @@ impl Store {
     }
 
     /// Texts first, then the list that names them, then the removal of what it no longer names.
-    /// Stopping at any point loses nothing.
-    pub fn save(&self, session: &Session, texts: &[(u64, Rope)]) -> io::Result<()> {
+    /// Stopping at any point loses nothing. Gives the texts that the list names and that are not
+    /// there, which happens when someone cleans the folder.
+    pub fn save(&self, session: &Session, texts: &[(u64, Rope)]) -> io::Result<Vec<u64>> {
         fs::create_dir_all(&self.folder)?;
         for (id, text) in texts {
             replace(&self.text_path(*id), |file| text.write_to(file))?;
@@ -142,14 +149,23 @@ impl Store {
         let list = serde_json::to_vec(session)?;
         replace(&self.folder.join(FILE), |file| io::Write::write_all(file, &list))?;
         let tabs = session.tabs.iter().chain(&session.closed);
-        let named: HashSet<u64> = tabs.filter(|tab| tab.unsaved).map(|tab| tab.id).collect();
-        for (id, path) in self.kept() {
-            if !named.contains(&id) {
+        let mut named: HashSet<u64> = tabs.filter(|tab| tab.unsaved).map(|tab| tab.id).collect();
+        for entry in fs::read_dir(&self.folder)?.flatten() {
+            let path = entry.path();
+            let is_kept = text_id(&path).map(|id| named.remove(&id));
+            // A file that was not whole when the program was stopped.
+            let half = path.extension().is_some_and(|kind| kind == NEW);
+            if is_kept == Some(false) || half {
                 let _ = fs::remove_file(path);
             }
         }
-        Ok(())
+        Ok(named.into_iter().collect())
     }
+}
+
+fn text_id(path: &Path) -> Option<u64> {
+    let id = path.file_name()?.to_str()?.strip_suffix(".txt")?;
+    id.parse().ok().filter(|id| *id <= LAST_ID)
 }
 
 fn recovered(id: u64) -> Tab {
@@ -163,17 +179,21 @@ fn recovered(id: u64) -> Tab {
 
 /// Writes a file whole or not at all.
 fn replace(path: &Path, write: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>) -> io::Result<()> {
-    let new = path.with_extension("new");
-    let mut file = io::BufWriter::new(fs::File::create(&new)?);
+    let new = path.with_extension(NEW);
+    let file = patient(&SHORT, || fs::File::create(&new))?;
+    let mut file = io::BufWriter::with_capacity(64 * 1024, file);
     write(&mut file)?;
     file.into_inner()?.sync_all()?;
-    fs::rename(new, path)
+    patient(&SHORT, || fs::rename(&new, path))
 }
+
+/// Comes when everything is on the disk, with what `Store::save` gives.
+pub type Saved = mpsc::Receiver<io::Result<Vec<u64>>>;
 
 struct Job {
     session: Session,
     texts: Vec<(u64, Rope)>,
-    answer: mpsc::Sender<io::Result<()>>,
+    answer: mpsc::Sender<io::Result<Vec<u64>>>,
 }
 
 /// Saves sessions in order, on its own thread.
@@ -182,18 +202,22 @@ pub struct Saver {
 }
 
 impl Saver {
-    pub fn new(store: Store) -> Self {
+    /// `wake` runs on the other thread after each answer.
+    pub fn new(store: Store, wake: impl Fn() + Send + 'static) -> Self {
         let (jobs, received) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            for job in received {
-                let _ = job.answer.send(store.save(&job.session, &job.texts));
+            for Job { session, texts, answer } in received {
+                let saved = store.save(&session, &texts);
+                // The memory of texts that were closed meanwhile is free before the answer is there.
+                drop(texts);
+                let _ = answer.send(saved);
+                wake();
             }
         });
         Self { jobs }
     }
 
-    /// The answer arrives when everything is on the disk.
-    pub fn save(&self, session: Session, texts: Vec<(u64, Rope)>) -> mpsc::Receiver<io::Result<()>> {
+    pub fn save(&self, session: Session, texts: Vec<(u64, Rope)>) -> Saved {
         let (answer, result) = mpsc::channel();
         let _ = self.jobs.send(Job { session, texts, answer });
         result
@@ -203,6 +227,8 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NONE: [u64; 0] = [];
 
     fn store(name: &str) -> Store {
         let folder = std::env::temp_dir().join(format!("notepad-rs-{name}-{}", std::process::id()));
@@ -232,15 +258,24 @@ mod tests {
             no_wrap: true,
         };
         let texts = [(1, "ação\r\n😀".into()), (3, "closed".into())];
-        store.save(&session, &texts).unwrap();
+        assert_eq!(store.save(&session, &texts).unwrap(), NONE);
         assert_eq!(store.load(), session);
         assert_eq!(store.text(1).unwrap(), "ação\r\n😀");
 
-        // Only texts that are still named stay, also without being sent again.
+        // Only texts that are still named stay, also without being sent again, and files that were
+        // not finished go.
         session.closed.clear();
-        store.save(&session, &[]).unwrap();
+        fs::write(store.folder.join("9.new"), "half").unwrap();
+        assert_eq!(store.save(&session, &[]).unwrap(), NONE);
         assert!(store.text(1).is_ok());
         assert!(store.text(3).is_err());
+        assert_eq!(fs::read_dir(&store.folder).unwrap().count(), 2);
+
+        // Someone cleans the folder while the program is open.
+        fs::remove_dir_all(&store.folder).unwrap();
+        assert_eq!(store.save(&session, &[]).unwrap(), [1]);
+        assert_eq!(store.save(&session, &texts[..1]).unwrap(), NONE);
+        assert_eq!(store.load(), session);
         fs::remove_dir_all(store.folder).unwrap();
     }
 
@@ -263,7 +298,8 @@ mod tests {
     fn the_last_save_wins() {
         let place = store("order");
         let folder = place.folder.clone();
-        let saver = Saver::new(place);
+        let (wake, woken) = mpsc::channel();
+        let saver = Saver::new(place, move || wake.send(()).unwrap());
         let session = Session {
             tabs: vec![tab(1, true)],
             ..Session::default()
@@ -273,6 +309,7 @@ mod tests {
         }
         let last = saver.save(session, vec![(1, "last".into())]);
         last.recv().unwrap().unwrap();
+        assert_eq!(woken.iter().take(21).count(), 21);
         assert_eq!(Store::new(folder.clone()).text(1).unwrap(), "last");
         fs::remove_dir_all(folder).unwrap();
     }

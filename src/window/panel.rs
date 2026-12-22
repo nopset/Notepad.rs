@@ -7,7 +7,7 @@
 use super::{
     app::Command,
     command, down, high, low,
-    paint::{self, Canvas, Surface, Tools, rect},
+    paint::{self, Canvas, rect},
     shortcut, watch_mouse, with,
 };
 use notepad_rs::search::Options;
@@ -47,10 +47,9 @@ struct Windows {
 }
 
 struct Look {
-    surface: Surface,
+    write: IDWriteFactory,
     middle: IDWriteTextFormat,
     count: IDWriteTextFormat,
-    font: HFONT,
     scale: f32,
 }
 
@@ -63,6 +62,8 @@ thread_local! {
     static PRESSED: Cell<Option<Button>> = const { Cell::new(None) };
     /// The colors of the fields, and the brush for the one behind the text.
     static COLORS: Cell<(u32, u32, HBRUSH)> = const { Cell::new((0, 0, HBRUSH(std::ptr::null_mut()))) };
+    /// Of the fields.
+    static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
     static FIELD: Cell<WNDPROC> = const { Cell::new(None) };
 }
 
@@ -82,7 +83,7 @@ pub fn open(main: HWND, replacing: bool) {
         let doc = app.doc();
         let range = doc.selection().range();
         let one_line = range.len() <= 200 && doc.line_of(range.start) == doc.line_of(range.end);
-        (one_line && !range.is_empty()).then(|| doc.selected_text())
+        (one_line && !range.is_empty()).then(|| doc.selected_text().to_string())
     });
     OPEN.set((true, replacing || (was_open && OPEN.get().1)));
     place();
@@ -117,7 +118,7 @@ pub fn close(main: HWND) {
     with(|app| app.panel_closed());
 }
 
-/// Direct2D has to go before the program ends.
+/// DirectWrite has to go before the program ends.
 pub fn release() {
     LOOK.take();
 }
@@ -275,17 +276,14 @@ pub fn place() {
                 let middle = paint::label_format(&write, 13.0 * scale, false)?;
                 middle.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 Ok(Look {
-                    surface: Surface::new(windows.panel, Some(Tools::new()?)),
                     middle,
                     count: paint::label_format(&write, 12.0 * scale, true)?,
-                    font,
+                    write: write.clone(),
                     scale,
                 })
             };
-            let old = LOOK.replace(make().ok());
-            if let Some(old) = old {
-                let _ = DeleteObject(old.font.into());
-            }
+            LOOK.set(make().ok());
+            let _ = DeleteObject(FONT.replace(font).into());
         }
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
         let _ = SetWindowPos(windows.panel, None, left, top, places.width, height, flags);
@@ -374,7 +372,7 @@ fn hover(button: Option<Button>) {
     }
 }
 
-fn paint(windows: Windows) {
+fn paint(windows: Windows, dc: HDC) {
     let state = with(|app| (app.look(), app.search_label(), app.search_options()));
     let (Some(places), Some(((theme, scale), label, options))) = (places(), state) else {
         return;
@@ -384,10 +382,9 @@ fn paint(windows: Windows) {
         let _ = GetClientRect(windows.panel, &mut area);
         (GetFocus(), OPEN.get().1)
     };
-    LOOK.with_borrow_mut(|look| {
+    LOOK.with_borrow(|look| {
         let Some(look) = look else { return };
-        look.surface.resize(area.right, area.bottom);
-        look.surface.draw(area, |canvas: &Canvas| {
+        paint::draw(&look.write, dc, area, |canvas: &Canvas| {
             let unit = |size: f32| size * scale;
             let line = unit(1.1);
             canvas.fill(area, theme.paper);
@@ -474,17 +471,11 @@ extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                let _ = ValidateRect(Some(window), None);
-                paint(windows);
+                let mut area = PAINTSTRUCT::default();
+                paint(windows, BeginPaint(window, &mut area));
+                let _ = EndPaint(window, &area);
             }
-            WM_PRINTCLIENT => {
-                paint(windows);
-                LOOK.with_borrow(|look| {
-                    if let Some(look) = look {
-                        look.surface.print(HDC(w.0 as _));
-                    }
-                });
-            }
+            WM_PRINTCLIENT => paint(windows, HDC(w.0 as _)),
             _ => return DefWindowProcW(window, message, w, l),
         }
     }

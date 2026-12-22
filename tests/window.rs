@@ -88,13 +88,8 @@ fn mouse_selects_words_and_lines() {
     let folder = Folder::new("mouse");
     let program = Program::start(&folder, &[]);
     program.text("one two three\rfour five\rsix");
-    let click = |x, y| {
-        program.mouse(WM_LBUTTONDOWN, x, y);
-        program.mouse(WM_LBUTTONUP, x, y);
-    };
-    // The second word, by a double click.
-    click(65, 60);
-    click(65, 60);
+    // The second word.
+    program.double_click(65, 60);
     program.text("2");
     program.check_picture("double click");
     // From the second line to the end of the page.
@@ -106,6 +101,36 @@ fn mouse_selects_words_and_lines() {
     program.key(VK_BACK);
     program.close();
     assert_eq!(folder.kept(), ["one 2 three\r\n"]);
+}
+
+/// Marks that go one over the other leave their row, also far away.
+#[test]
+fn letters_taller_than_their_rows() {
+    let folder = Folder::new("tall");
+    let program = Program::start(&folder, &[]);
+    let (up, down) = ("\u{30d}".repeat(30), "\u{316}".repeat(30));
+    let tall = format!("plain E{up} and E{down} ཀྐྐྐྐྐྐ");
+    for (n, text) in ["1", "2", "3", "4", "5", "6", &tall, "8", "9", "10", "11", "12", "13"]
+        .iter()
+        .enumerate()
+    {
+        program.text(&format!("{text}\r"));
+        program.check_picture(&format!("line {}", n + 1));
+    }
+    program.save_picture("tall");
+    for step in 0..12 {
+        program.key(VK_UP);
+        program.text("x");
+        program.check_picture(&format!("a letter {step} lines above"));
+    }
+    // In a line of many rows, the ink stays inside of the line.
+    program.text(&format!("{} {tall} {}", "word ".repeat(150), "word ".repeat(150)));
+    program.check_picture("a long line");
+    for step in 0..6 {
+        program.send(WM_MOUSEWHEEL, ((-120i32) << 16) as u32 as usize, 0);
+        program.check_picture(&format!("scrolling {step}"));
+    }
+    program.close();
 }
 
 #[test]
@@ -160,6 +185,132 @@ fn a_match_is_not_behind_the_panel() {
     let last = program.picture();
     let same = rows(&first).iter().zip(rows(&last)).filter(|(a, b)| **a == *b).count();
     assert!(same > 900 * 24, "the text moved: {same}");
+    program.close();
+}
+
+/// Top and bottom of the thumb of the scrollbar.
+fn thumb(program: &Program) -> Option<(i32, i32)> {
+    let ((width, height), picture) = (program.size(), program.picture());
+    let is_thumb = |y: &i32| picture[(y * width + width - 6) as usize] == 0x3A3A3A;
+    let mut rows = (45..height).filter(is_thumb);
+    let first = rows.next()?;
+    Some((first, rows.next_back().unwrap_or(first)))
+}
+
+/// Programs write files that are a single line. With and without word wrap.
+#[test]
+fn the_scrollbar_goes_through_a_long_line() {
+    let folder = Folder::new("scrollbar");
+    let program = Program::start(&folder, &[]);
+    program.text("a short note");
+    assert_eq!(thumb(&program), None);
+    program.command(FIND);
+    assert_eq!(thumb(&program), None);
+    program.send_to(program.panel()[1], WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
+    let numbers: String = (0..60_000).map(|n| format!("{n:05} ")).collect();
+    for (name, text) in [
+        ("line", numbers.clone()),
+        ("lines", numbers.replace("0 ", "0\n")),
+        ("mixed", format!("{}{numbers}", "\n".repeat(20))),
+    ] {
+        for wrap in [true, false] {
+            let file = folder.file(&format!("{name} {wrap}.txt"), text.as_bytes());
+            give(&folder, &[&file]);
+            wait_for("the file", || {
+                title(&program).starts_with(&format!("{name} {wrap}")).then_some(())
+            });
+            let (width, height) = program.size();
+            let (top, bottom) = thumb(&program).expect("a scrollbar");
+            assert!(top < 48 && bottom < 200, "{name} {wrap}: {top} to {bottom}");
+            let mut places = Vec::new();
+            for (n, part) in [0.5, 0.25, 0.75].into_iter().enumerate() {
+                // A press beside the thumb brings it there.
+                let y = 44 + ((height - 48) as f64 * part) as i32;
+                program.mouse(WM_LBUTTONDOWN, width - 5, y);
+                program.mouse(WM_LBUTTONUP, width - 5, y);
+                program.mouse(WM_MOUSEMOVE, 300, 300);
+                let (top, bottom) = thumb(&program).expect("a scrollbar");
+                assert!(
+                    ((top + bottom) / 2 - y).abs() < 12,
+                    "{name} {wrap}: {top} to {bottom}, not {y}"
+                );
+                places.push(f64::from(top - 44) / f64::from(height - 48 - (bottom + 1 - top)));
+                program.click(24, 70);
+                program.text(&format!("<{n}>"));
+            }
+            program.mouse(WM_LBUTTONDOWN, width - 5, height - 3);
+            program.mouse(WM_LBUTTONUP, width - 5, height - 3);
+            program.mouse(WM_MOUSEMOVE, 300, 300);
+            program.click(width - 40, height - 40);
+            program.text("<3>");
+            let (_, bottom) = thumb(&program).expect("a scrollbar");
+            assert!(bottom > height - 8, "{name} {wrap}: {bottom} of {height}");
+            program.check_picture(name);
+            program.command(SAVE);
+            let saved = fs::read_to_string(&file).unwrap();
+            // The row at the top of the page, and where its text is in the long line.
+            let rows = saved.len() as f64 / if wrap { 104.0 } else { 4096.0 };
+            let before = if name == "mixed" { 20.0 } else { 0.0 };
+            for (n, place) in places.into_iter().enumerate() {
+                let at = saved.find(&format!("<{n}>")).unwrap() as f64 / saved.len() as f64;
+                let row = place * (before + rows - 22.0);
+                let wanted = if name == "lines" { place } else { (row - before) / rows };
+                assert!((at - wanted).abs() < 0.05, "{name} {wrap}: {at:.3} and not {wanted:.3}");
+            }
+            // Without word wrap, a part of a long line goes on past the side of the window.
+            let after = saved.len() - saved.find("<3>").unwrap();
+            let most = if wrap && name != "lines" { 4 } else { 4096 };
+            assert!(after <= most, "{name} {wrap}: {after} after the last one");
+            program.command(WORD_WRAP);
+        }
+    }
+    program.close();
+}
+
+/// Goes down through texts whose rows are hard to guess, and back with the keyboard.
+#[test]
+fn the_scrollbar_follows_the_text() {
+    let folder = Folder::new("follow");
+    let program = Program::start(&folder, &[]);
+    let long = format!("{}\n", "some words of a paragraph ".repeat(20));
+    let addresses = format!("{}\n", format!("{} ", "x".repeat(60)).repeat(9));
+    for (name, text) in [
+        ("long first", format!("{}{}", long.repeat(30), "short\n".repeat(30))),
+        ("short first", format!("{}{}", "short\n".repeat(30), long.repeat(30))),
+        ("little rows", addresses.repeat(9)),
+        ("one row more", "short\n".repeat(23)),
+        ("Arabic", "\u{627}\u{644}\u{646}\u{635} ".repeat(900)),
+    ] {
+        let file = folder.file(&format!("{name}.txt"), text.as_bytes());
+        give(&folder, &[&file]);
+        wait_for("the file", || title(&program).starts_with(name).then_some(()));
+        let height = program.size().1;
+        let first = thumb(&program).expect(name);
+        assert!(first.0 <= 45, "{name}: {first:?} at the start");
+        let (mut before, mut steps) = (first, 0);
+        loop {
+            program.send(WM_MOUSEWHEEL, (-40i32 << 16) as u32 as usize, 0);
+            let now = thumb(&program).expect(name);
+            if now == before && now.1 >= height - 6 {
+                break;
+            }
+            assert!(now.0 >= before.0 - 1, "{name}: from {before:?} to {now:?}");
+            (before, steps) = (now, steps + 1);
+            assert!(steps < 900, "{name}: it stays at {now:?} of {height}");
+        }
+        // What the keyboard reaches is the same end.
+        let picture = program.picture();
+        program.command(SELECT_ALL);
+        program.key(VK_RIGHT);
+        let last = thumb(&program).expect(name);
+        assert_eq!(last, before, "{name}");
+        program.key(VK_LEFT);
+        program.check_picture(name);
+        program.command(SELECT_ALL);
+        program.key(VK_LEFT);
+        assert_eq!(thumb(&program), Some(first), "{name}");
+        drop(picture);
+    }
     program.close();
 }
 
@@ -227,8 +378,7 @@ fn check_random_steps(first_seed: u32) {
                 program.mouse(WM_LBUTTONUP, x, y);
             }
             10 => {
-                program.mouse(WM_LBUTTONDOWN, x, y);
-                program.mouse(WM_LBUTTONUP, x, y);
+                program.click(x, y);
             }
             12 => program.command([FIND_NEXT, FIND_PREVIOUS, FIND][random(3) as usize]),
             13 => program.command([ZOOM_IN, ZOOM_OUT, WORD_WRAP][random(3) as usize]),

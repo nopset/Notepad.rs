@@ -5,3 +5,4 @@ pub mod format;
 pub mod load;
 pub mod search;
 pub mod session;
+pub mod text;

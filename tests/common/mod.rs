@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 
 use std::{
+    cell::Cell,
+    ffi::OsString,
     fs,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
     thread::sleep,
@@ -13,8 +16,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        System::{StationsAndDesktops::*, Threading::*},
+        System::{JobObjects::*, ProcessStatus::*, StationsAndDesktops::*, Threading::*},
         UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::*,
@@ -23,9 +25,11 @@ use windows::{
 pub const NEW: usize = 100;
 pub const OPEN: usize = 101;
 pub const SAVE: usize = 102;
+pub const SAVE_AS: usize = 103;
 pub const CLOSE_TAB: usize = 104;
 pub const REOPEN: usize = 105;
 pub const NEXT_TAB: usize = 106;
+pub const PREVIOUS_TAB: usize = 107;
 pub const UNDO: usize = 108;
 pub const REDO: usize = 109;
 pub const CUT: usize = 110;
@@ -58,13 +62,13 @@ impl Folder {
         path
     }
 
+    /// The texts that are kept in the folder of the program.
     pub fn kept(&self) -> Vec<String> {
-        let entries = fs::read_dir(self.0.join("data"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path());
-        let texts = entries.filter(|path| path.extension().is_some_and(|e| e == "txt"));
-        let mut texts: Vec<_> = texts.map(|path| fs::read_to_string(path).unwrap()).collect();
+        let entries = fs::read_dir(self.0.join("data")).into_iter().flatten().flatten();
+        let texts = entries
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "txt"));
+        let mut texts: Vec<_> = texts.filter_map(|path| fs::read_to_string(path).ok()).collect();
         texts.sort();
         texts
     }
@@ -93,10 +97,17 @@ pub fn launch_with(folder: &Folder, files: &[&Path], more: &[(&str, &str)]) -> (
 
 pub fn launch_program(program: &Path, folder: &Folder, files: &[&Path], more: &[(&str, &str)]) -> (HANDLE, u32) {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let mut line = format!("\"{}\"", program.display());
+    let mut line = OsString::from(format!("\"{}\"", program.display()));
     for file in files {
-        line += &format!(" \"{}\"", file.display());
+        line.push(" \"");
+        line.push(file);
+        // A bar before the quote would make the quote part of the name.
+        if file.to_string_lossy().ends_with('\\') {
+            line.push("\\");
+        }
+        line.push("\"");
     }
+    let mut line: Vec<u16> = line.encode_wide().chain([0]).collect();
     let mut variables: Vec<(String, String)> = std::env::vars().filter(|(name, _)| name != "NOTEPAD_RS_DATA").collect();
     variables.push(("NOTEPAD_RS_DATA".into(), folder.0.join("data").display().to_string()));
     variables.extend(more.iter().map(|(name, value)| (name.to_string(), value.to_string())));
@@ -105,7 +116,7 @@ pub fn launch_program(program: &Path, folder: &Folder, files: &[&Path], more: &[
         .flat_map(|(name, value)| wide(&format!("{name}={value}")))
         .collect();
     block.push(0);
-    let (mut line, mut desktop) = (wide(&line), wide("notepad-rs-tests"));
+    let mut desktop = wide("notepad-rs-tests");
     unsafe {
         // One handle for all tests: opening the desktop again may be denied.
         let desk = *DESKTOP.get_or_init(|| {
@@ -183,6 +194,13 @@ pub fn titles() -> Vec<String> {
     all
 }
 
+/// Opens files as Windows does while the program is open: with another start, which ends by itself.
+pub fn give(folder: &Folder, files: &[&Path]) {
+    let (second, _) = launch(folder, files);
+    let end = unsafe { WaitForSingleObject(second, 10_000) };
+    assert_eq!(end, WAIT_OBJECT_0, "{files:?}");
+}
+
 impl Program {
     pub fn start(folder: &Folder, files: &[&Path]) -> Self {
         Self::start_with(folder, files, &[])
@@ -198,6 +216,7 @@ impl Program {
                     window,
                     started: clock.elapsed(),
                 };
+                program.keep_what_is_drawn();
                 program.fit();
                 return program;
             }
@@ -210,6 +229,32 @@ impl Program {
                 panic!("the window did not open, exit code {code:#x}, windows: {:?}", titles());
             }
             sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The program can have this much memory and no more, as when others took the rest.
+    pub fn start_with_memory(folder: &Folder, files: &[&Path], megabytes: usize) -> Self {
+        let program = Self::start_with(folder, files, &[("NOTEPAD_RS_MEMORY", &megabytes.to_string())]);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            ProcessMemoryLimit: megabytes << 20,
+            ..Default::default()
+        };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        unsafe {
+            let job = CreateJobObjectW(None, None).unwrap();
+            let (kind, size) = (JobObjectExtendedLimitInformation, size_of_val(&limits) as u32);
+            SetInformationJobObject(job, kind, (&raw const limits).cast(), size).unwrap();
+            AssignProcessToJobObject(job, program.process).unwrap();
+        }
+        program
+    }
+
+    /// On a desktop that is not seen, Windows forgets what is drawn, except in layered windows.
+    fn keep_what_is_drawn(&self) {
+        unsafe {
+            let style = GetWindowLongPtrW(self.window, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize;
+            SetWindowLongPtrW(self.window, GWL_EXSTYLE, style);
+            SetLayeredWindowAttributes(self.window, COLORREF(0), 255, LWA_ALPHA).unwrap();
         }
     }
 
@@ -349,6 +394,19 @@ impl Program {
         self.send(message, 0, (y << 16 | x & 0xFFFF) as isize);
     }
 
+    pub fn click(&self, x: i32, y: i32) {
+        self.mouse(WM_LBUTTONDOWN, x, y);
+        self.mouse(WM_LBUTTONUP, x, y);
+    }
+
+    pub fn double_click(&self, x: i32, y: i32) {
+        // A message that is sent has the time of the last one that was posted.
+        self.post(WM_NULL, 0, 0);
+        sleep(Duration::from_millis(30));
+        self.click(x, y);
+        self.click(x, y);
+    }
+
     /// Closes the window and waits for the end of the program.
     pub fn close(self) {
         self.send(WM_CLOSE, 0, 0);
@@ -358,8 +416,16 @@ impl Program {
         assert_eq!(code, 0);
     }
 
+    /// What is in the window, without asking the program to draw it again.
     pub fn picture(&self) -> Vec<u32> {
         let (width, height) = self.size();
+        // It may be in the middle of something, and what it marks then is drawn at its own time.
+        wait_for("the drawing", || unsafe {
+            self.send(WM_NULL, 0, 0);
+            let _ = RedrawWindow(Some(self.window), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+            (!GetUpdateRect(self.window, None, false).as_bool()).then_some(())
+        });
+        self.send(WM_NULL, 0, 0);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: 40,
@@ -376,7 +442,11 @@ impl Program {
             let mut bits = std::ptr::null_mut();
             let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
             let before = SelectObject(dc, bitmap.into());
-            assert!(PrintWindow(self.window, dc, PRINT_WINDOW_FLAGS(1)).as_bool());
+            // From the window itself, with the panel. What Windows composes of it comes later, and
+            // is something else while a window grows or shrinks.
+            let from = GetDCEx(Some(self.window), None, DCX_CACHE);
+            BitBlt(dc, 0, 0, width, height, Some(from), 0, 0, SRCCOPY).unwrap();
+            ReleaseDC(Some(self.window), from);
             let _ = GdiFlush();
             let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize);
             let pixels = pixels.iter().map(|pixel| pixel & 0xFF_FFFF).collect();
@@ -415,11 +485,13 @@ impl Program {
                 (panel.right, panel.bottom) = (corners[1].x, corners[1].y);
             }
         }
-        let row = self.size().0;
+        let (row, height) = self.size();
         let picture = || {
             let mut picture = self.picture();
-            for y in panel.top..panel.bottom {
-                picture[(y * row + panel.left) as usize..(y * row + panel.right) as usize].fill(0);
+            // With a large scale, it may be larger than the window.
+            for y in panel.top..panel.bottom.min(height) {
+                let (left, right) = (panel.left.clamp(0, row), panel.right.clamp(0, row));
+                picture[(y * row + left) as usize..(y * row + right) as usize].fill(0);
             }
             picture
         };
@@ -442,6 +514,9 @@ impl Program {
             save("failed-whole", &whole, self.size());
             let columns = wrong.iter().map(|n| n % row);
             let (left, right) = (columns.clone().min().unwrap(), columns.max().unwrap());
+            if is_new_size(&wrong, row, whole.len()) {
+                return;
+            }
             panic!(
                 "{when}: {} pixels differ, x {left}-{right}, y {}-{}",
                 wrong.len(),
@@ -450,6 +525,22 @@ impl Program {
             );
         }
     }
+}
+
+/// The first time that a computer draws letters of some size, Windows draws a few of their pixels
+/// in another way than from then on. A mistake of the program comes again, or is larger.
+fn is_new_size(wrong: &[usize], row: usize, all: usize) -> bool {
+    thread_local! {
+        static TIMES: Cell<u32> = const { Cell::new(0) };
+    }
+    let near = |a: usize, b: usize| (a % row).abs_diff(b % row) <= 4 && (a / row).abs_diff(b / row) <= 4;
+    let around = |n: usize| wrong.iter().filter(|other| near(n, **other)).count();
+    if wrong.len() > all / 2000 || wrong.iter().any(|n| around(*n) > 12) {
+        return false;
+    }
+    TIMES.set(TIMES.get() + 1);
+    println!("{} pixels of a new size", wrong.len());
+    TIMES.get() <= 2
 }
 
 impl Drop for Program {
@@ -505,4 +596,70 @@ fn save(name: &str, picture: &[u32], (width, height): (i32, i32)) {
         file.extend(&pixel.to_be_bytes()[1..]);
     }
     fs::write(Path::new(&folder).join(format!("{name}.ppm")), file).unwrap();
+}
+
+/// Answers a question of the program, and gives its text.
+pub fn answer(program: &Program, button: MESSAGEBOX_RESULT) -> String {
+    let dialog = wait_for("the question", || window_like(program, w!("#32770")));
+    let mut text = [0; 4000];
+    unsafe {
+        let label = GetDlgItem(Some(dialog), 0xFFFF).unwrap();
+        let length = SendMessageW(
+            label,
+            WM_GETTEXT,
+            Some(WPARAM(4000)),
+            Some(LPARAM(text.as_mut_ptr() as isize)),
+        )
+        .0;
+        // The only button of a message has another number, but closing it is the same.
+        let message = if button == IDOK { WM_CLOSE } else { WM_COMMAND };
+        PostMessageW(Some(dialog), message, WPARAM(button.0 as usize), LPARAM(0)).unwrap();
+        wait_for("the end of the question", || {
+            (!IsWindow(Some(dialog)).as_bool()).then_some(())
+        });
+        String::from_utf16_lossy(&text[..length as usize])
+    }
+}
+
+pub fn title(program: &Program) -> String {
+    let mut title = [0; 300];
+    let length = unsafe { GetWindowTextW(program.window, &mut title) } as usize;
+    String::from_utf16_lossy(&title[..length])
+}
+
+pub fn memory(program: &Program) -> f64 {
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&memory) as u32;
+    unsafe { GetProcessMemoryInfo(program.process, (&raw mut memory).cast(), size).unwrap() };
+    memory.PrivateUsage as f64 / 1048576.0
+}
+
+/// The field for the name in a dialog of Windows.
+pub fn name_field(dialog: HWND) -> Option<HWND> {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        let mut class = [0; 32];
+        unsafe {
+            let length = GetClassNameW(window, &mut class) as usize;
+            let id = GetDlgCtrlID(window);
+            if String::from_utf16_lossy(&class[..length]) == "Edit" && [1001, 1148].contains(&id) {
+                *(found.0 as *mut Option<HWND>) = Some(window);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut found = None;
+    unsafe {
+        let _ = EnumChildWindows(Some(dialog), Some(each), LPARAM(&raw mut found as isize));
+    }
+    found
+}
+
+pub struct Random(pub u32);
+
+impl Random {
+    pub fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 16) as usize % limit
+    }
 }

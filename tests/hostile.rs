@@ -16,59 +16,14 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{DataExchange::COPYDATASTRUCT, ProcessStatus::*, Threading::*},
+        System::{DataExchange::COPYDATASTRUCT, Threading::*},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::*,
 };
 
-struct Random(u32);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.0 >> 16) as usize % limit
-    }
-}
-
-/// Answers a question of the program, and gives its text.
-fn answer(program: &Program, button: MESSAGEBOX_RESULT) -> String {
-    let dialog = wait_for("the question", || window_like(program, w!("#32770")));
-    let mut text = [0; 500];
-    unsafe {
-        let label = GetDlgItem(Some(dialog), 0xFFFF).unwrap();
-        let length = SendMessageW(
-            label,
-            WM_GETTEXT,
-            Some(WPARAM(500)),
-            Some(LPARAM(text.as_mut_ptr() as isize)),
-        )
-        .0;
-        // The only button of a message has another number, but closing it is the same.
-        let message = if button == IDOK { WM_CLOSE } else { WM_COMMAND };
-        PostMessageW(Some(dialog), message, WPARAM(button.0 as usize), LPARAM(0)).unwrap();
-        wait_for("the end of the question", || {
-            (!IsWindow(Some(dialog)).as_bool()).then_some(())
-        });
-        String::from_utf16_lossy(&text[..length as usize])
-    }
-}
-
-fn title(program: &Program) -> String {
-    let mut title = [0; 300];
-    let length = unsafe { GetWindowTextW(program.window, &mut title) } as usize;
-    String::from_utf16_lossy(&title[..length])
-}
-
-fn memory(program: &Program) -> f64 {
-    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
-    let size = size_of_val(&memory) as u32;
-    unsafe { GetProcessMemoryInfo(program.process, (&raw mut memory).cast(), size).unwrap() };
-    memory.PrivateUsage as f64 / 1048576.0
-}
-
-/// NOTEPAD_RS_SEED tries other steps.
-fn senseless_input(seed: u32) {
+/// NOTEPAD_RS_SEED tries other steps. `memory` is a limit in MB.
+fn senseless_input(seed: u32, memory: Option<usize>) {
     let more = std::env::var("NOTEPAD_RS_SEED").map_or(0, |more| more.parse().unwrap());
     let seed = seed + more * 7;
     let folder = Folder::new(&format!("senseless-{seed}"));
@@ -92,11 +47,22 @@ fn senseless_input(seed: u32) {
         folder.file("mixed.txt", mixed.as_bytes()),
         folder.file("empty.txt", b""),
         folder.file("bytes.txt", &(0..=255u8).cycle().take(9000).collect::<Vec<_>>()),
+        // More than there is memory for, when there is a limit.
+        folder.file(
+            "words.txt",
+            &b"word a word\r\n".repeat(if memory.is_some() { 900_000 } else { 9 }),
+        ),
     ];
     let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-    let program = Program::start(&folder, &files);
+    let program = match memory {
+        Some(megabytes) => Program::start_with_memory(&folder, &files, megabytes),
+        None => Program::start(&folder, &files),
+    };
     let mut random = Random(seed);
     let mut last = Vec::new();
+    let long = "a long line that wraps ".repeat(20);
+    let tall = "Z\u{30d}\u{30e}\u{304}\u{305}\u{33f}\u{311}\u{316}\u{317}\u{318}\u{319} ཧཱུྃ ஸ்ரீ ";
+    let texts = ["\r\r\r", "ab", "é\r", "\t", "x y z ", &long, tall, "שלום a עולם", "\r"];
     // No dialogs, no clipboard, and nothing that registers the program.
     let commands = [
         100, 104, 105, 106, 107, 108, 109, 113, 114, 116, 117, 118, 119, 120, 121, 122, 123, 0, 999, 65535,
@@ -142,14 +108,17 @@ fn senseless_input(seed: u32) {
             }
             9 => {
                 program.send(WM_TIMER, random.below(6), 0);
-                program.send(WM_APP + 1, 0, 0);
+                // The messages of the program itself, and one to change the scale.
+                let own = 1 + random.below(4);
+                program.send(WM_APP + own as u32, [96, 120, 144, 240][random.below(4)], 0);
+                program.send(WM_SETTINGCHANGE, 0, 0);
                 program.send(
                     [WM_SETFOCUS, WM_KILLFOCUS, WM_MOUSELEAVE_, WM_CAPTURECHANGED][random.below(4)],
                     0,
                     0,
                 );
             }
-            10 => program.text(["\r\r\r", "ab", "é\r", "\t", "x y z "][random.below(5)]),
+            10 => program.text(texts[random.below(texts.len())]),
             11 => {
                 program.command(REPLACE);
                 let [_, find, with] = program.panel();
@@ -185,22 +154,22 @@ const WM_MOUSELEAVE_: u32 = 0x2A3;
 
 #[test]
 fn senseless_input_1() {
-    senseless_input(1);
+    senseless_input(1, None);
 }
 
 #[test]
 fn senseless_input_2() {
-    senseless_input(2222);
+    senseless_input(2222, None);
 }
 
 #[test]
 fn senseless_input_3() {
-    senseless_input(31);
+    senseless_input(31, None);
 }
 
 #[test]
-fn senseless_input_4() {
-    senseless_input(404);
+fn senseless_input_with_little_memory() {
+    senseless_input(404, Some(60));
 }
 
 /// Another window may take the mouse before the button is released.
@@ -242,8 +211,54 @@ fn messages_from_other_programs() {
     names.extend(good.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
     names.push(7);
     give(1, &names);
-    assert!(title(&program).starts_with("good.txt"));
+    wait_for("the file", || title(&program).starts_with("good.txt").then_some(()));
     program.close();
+}
+
+/// Every message of Windows, with values that make no sense.
+#[test]
+fn messages_of_every_kind() {
+    // These end the window or the program, wait for the mouse in menus and frames, or use the
+    // clipboard.
+    let mut not = vec![
+        0x02, 0x10, 0x12, 0x16, 0x7B, 0x82, 0xA1, 0xA3, 0xA4, 0xA5, 0x111, 0x112, 0x313,
+    ];
+    not.extend(0x300..=0x304);
+    let folder = Folder::new("every-message");
+    let program = Program::start(&folder, &[]);
+    let mut random = Random(9);
+    let values = [
+        0,
+        1,
+        -1,
+        7,
+        0x7FFF,
+        0x10000,
+        i32::MAX as isize,
+        i32::MIN as isize,
+        isize::MAX,
+    ];
+    let mut delivered = 0;
+    for message in (0..0x400).filter(|message| !not.contains(message)) {
+        for _ in 0..12 {
+            let (w, l) = (values[random.below(9)], values[random.below(9)]);
+            // Windows does not take the ones that carry memory from another program.
+            let sent = unsafe { PostMessageW(Some(program.window), message, WPARAM(w as usize), LPARAM(l)) };
+            delivered += sent.is_ok() as u32;
+        }
+        program.send(WM_NULL, 0, 0);
+        let ended = unsafe { WaitForSingleObject(program.process, 0) } == WAIT_OBJECT_0;
+        assert!(!ended, "it ended after message {message:#x}");
+    }
+    println!("{delivered} messages");
+    // One of them stops all drawing, until it comes again.
+    program.send(WM_SETREDRAW, 1, 0);
+    program.send(WM_CAPTURECHANGED, 0, 0);
+    program.check_picture("after all messages");
+    program.command(NEW);
+    program.text("still here");
+    program.close();
+    assert!(folder.kept().contains(&"still here".to_owned()));
 }
 
 #[test]
@@ -522,16 +537,10 @@ fn enormous_files() {
                 println!("{name}: {what} {time} ms");
             }
         };
-        let words = || {
-            for _ in 0..2 {
-                program.mouse(WM_LBUTTONDOWN, 200, 200);
-                program.mouse(WM_LBUTTONUP, 200, 200);
-            }
-        };
         time("type", &|| program.text("a"));
         time("end of the line", &|| program.key(VK_END));
         time("page down", &|| program.key(VK_NEXT));
-        time("double click", &words);
+        time("double click", &|| program.double_click(200, 200));
         time("wrap off", &|| program.command(WORD_WRAP));
         time("type without wrap", &|| program.text("a"));
         time("wrap on", &|| program.command(WORD_WRAP));

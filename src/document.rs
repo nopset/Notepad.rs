@@ -4,16 +4,20 @@
 //! and in a very long file.
 
 use crate::{
-    format::{self, Decoded, Encoding, LineEnding, Unrepresentable},
+    format::{Decoded, Encoding, LineEnding},
     load::Loaded,
     search::Replaced,
+    text::{Builder, Text},
 };
-use ropey::Rope;
-use std::ops::Range;
+use memchr::memchr2_iter;
+use ropey::{Rope, RopeSlice};
+use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How far to look for the edge of one visible character.
 const NEAR: usize = 64;
+/// Bytes that are in memory only for undo.
+const HISTORY: usize = if cfg!(test) { 6_500 } else { 256 << 20 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
@@ -46,11 +50,13 @@ pub enum Kind {
 
 struct Edit {
     at: usize,
-    removed: String,
-    inserted: String,
+    removed: Text,
+    inserted: Text,
     before: Selection,
     after: Selection,
     kind: Kind,
+    /// Bytes that are only in memory because of this step.
+    held: usize,
 }
 
 /// What an edit touched, so that only that is drawn again.
@@ -66,7 +72,9 @@ pub struct Document {
     pub encoding: Encoding,
     pub line_ending: LineEnding,
     selection: Selection,
-    done: Vec<Edit>,
+    done: VecDeque<Edit>,
+    /// Bytes of text that only the steps in `done` have.
+    held: usize,
     undone: Vec<Edit>,
     /// How many edits were done when the file was saved. None when undo cannot get back there.
     saved: Option<usize>,
@@ -100,7 +108,8 @@ impl Document {
             encoding: file.encoding,
             line_ending: file.line_ending,
             selection: Selection::default(),
-            done: Vec::new(),
+            done: VecDeque::new(),
+            held: 0,
             undone: Vec::new(),
             saved: Some(0),
             closed: true,
@@ -142,10 +151,6 @@ impl Document {
         self.closed = true;
     }
 
-    pub fn encode(&self, encoding: Encoding) -> Result<Vec<u8>, Unrepresentable> {
-        format::encode(&self.text.to_string(), encoding)
-    }
-
     pub fn selection(&self) -> Selection {
         self.selection
     }
@@ -165,16 +170,48 @@ impl Document {
         self.select(Selection { anchor, head: at });
     }
 
-    pub fn selected_text(&self) -> String {
-        self.text.slice(self.selection.range()).to_string()
+    /// Puts the selection where it was in another run. The file may be another one since then.
+    pub fn restore(&mut self, selection: Selection) {
+        let inside_ending = |at: usize| {
+            let around = (at > 0).then(|| self.text.get_char(at - 1).zip(self.text.get_char(at)));
+            around.flatten() == Some(('\r', '\n'))
+        };
+        let whole = |at| if inside_ending(at) { at - 1 } else { at };
+        self.select(Selection {
+            anchor: whole(selection.anchor),
+            head: whole(selection.head),
+        });
+    }
+
+    pub fn selected_text(&self) -> RopeSlice<'_> {
+        self.text.slice(self.selection.range())
     }
 
     // Editing
 
     /// Replaces the selection. Line endings in `text` become the ones of the file.
     pub fn insert(&mut self, text: &str, kind: Kind) -> Change {
-        let text = self.with_own_line_endings(text);
-        self.replace(self.selection.range(), text, kind)
+        let text = if text.contains(['\r', '\n']) {
+            let mut own = self.paste();
+            own.push(text);
+            own.finish()
+        } else {
+            text.into()
+        };
+        self.insert_text(text, kind)
+    }
+
+    pub fn insert_text(&mut self, text: Text, kind: Kind) -> Change {
+        self.replace(self.selection.range(), text, kind, None)
+    }
+
+    /// Takes a text that comes in parts, to be inserted after the last one.
+    pub fn paste(&self) -> Paste {
+        Paste {
+            text: Builder::default(),
+            ending: self.line_ending.as_str(),
+            after_return: false,
+        }
     }
 
     /// Deletes the selection or, without one, the text between the caret and `to`.
@@ -187,47 +224,53 @@ impl Document {
         } else {
             (caret..to.min(self.len()), Kind::Delete)
         };
-        (!range.is_empty()).then(|| self.replace(range, String::new(), kind))
+        (!range.is_empty()).then(|| self.replace(range, Text::default(), kind, None))
     }
 
     /// Puts in what a search worked out, in one step of undo.
     pub fn replace_all(&mut self, replaced: Replaced) -> Option<Change> {
-        let change = self.replace(replaced.range, replaced.text?, Kind::Other);
+        let held = Some(replaced.copied);
+        let change = self.replace(replaced.range, replaced.text?.into(), Kind::Other, held);
         self.selection = Selection::caret(replaced.caret);
-        if let Some(edit) = self.done.last_mut() {
+        if let Some(edit) = self.done.back_mut() {
             edit.after = self.selection;
         }
         self.closed = true;
         Some(change)
     }
 
-    fn with_own_line_endings(&self, text: &str) -> String {
-        if !text.contains(['\r', '\n']) {
-            return text.to_owned();
-        }
-        let ending = self.line_ending.as_str();
-        text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', ending)
-    }
-
-    fn replace(&mut self, range: Range<usize>, inserted: String, kind: Kind) -> Change {
-        let removed = self.text.slice(range.clone()).to_string();
+    /// `held` is for a text that shares part of the one it replaces.
+    fn replace(&mut self, range: Range<usize>, inserted: Text, kind: Kind, held: Option<usize>) -> Change {
+        let removed = Text::from(self.text.slice(range.clone()));
+        // A long text shares its memory with the document.
+        let copy = if let Text::Short(text) = &inserted {
+            text.len()
+        } else {
+            0
+        };
         let edit = Edit {
             at: range.start,
-            after: Selection::caret(range.start + inserted.chars().count()),
+            after: Selection::caret(range.start + inserted.chars()),
             before: self.selection,
+            held: held.unwrap_or(removed.bytes()) + copy,
             removed,
             inserted,
             kind,
         };
         let change = self.apply(edit.at, &edit.removed, &edit.inserted);
         self.selection = edit.after;
+        if edit.removed.is_empty() && edit.inserted.is_empty() {
+            return change;
+        }
         self.undone.clear();
         if self.saved.is_some_and(|saved| saved > self.done.len()) {
             self.saved = None;
         }
+        self.held += edit.held;
         if let Some(edit) = self.join(edit) {
-            self.done.push(edit);
+            self.done.push_back(edit);
         }
+        self.forget_oldest();
         self.closed = false;
         change
     }
@@ -237,49 +280,60 @@ impl Document {
         if self.closed || self.saved == Some(self.done.len()) {
             return Some(edit);
         }
-        let Some(last) = self.done.last_mut().filter(|last| last.kind == edit.kind) else {
+        let Some(last) = self.done.back_mut().filter(|last| last.kind == edit.kind) else {
             return Some(edit);
         };
-        match edit.kind {
-            Kind::Typing => {
-                let starts_word =
-                    last.inserted.ends_with(char::is_whitespace) && !edit.inserted.starts_with(char::is_whitespace);
-                let follows = edit.at == last.at + last.inserted.chars().count();
-                if !follows || starts_word || !edit.removed.is_empty() {
+        let follows = edit.at == last.at + last.inserted.chars();
+        let precedes = edit.at + edit.removed.chars() == last.at;
+        match (&mut last.removed, &mut last.inserted, &edit.removed, &edit.inserted) {
+            (_, Text::Short(typed), removed, Text::Short(new)) if edit.kind == Kind::Typing => {
+                let starts_word = typed.ends_with(char::is_whitespace) && !new.starts_with(char::is_whitespace);
+                if !follows || starts_word || !removed.is_empty() {
                     return Some(edit);
                 }
-                last.inserted.push_str(&edit.inserted);
+                typed.push_str(new);
             }
-            Kind::Backspace if edit.at + edit.removed.chars().count() == last.at => {
+            (Text::Short(gone), _, Text::Short(removed), _) if edit.kind == Kind::Backspace && precedes => {
                 last.at = edit.at;
-                last.removed.insert_str(0, &edit.removed);
+                gone.insert_str(0, removed);
             }
-            Kind::Delete if edit.at == last.at => last.removed.push_str(&edit.removed),
+            (Text::Short(gone), _, Text::Short(removed), _) if edit.kind == Kind::Delete && edit.at == last.at => {
+                gone.push_str(removed);
+            }
             _ => return Some(edit),
         }
+        last.held += edit.held;
         last.after = edit.after;
         None
     }
 
+    /// Frees the first steps of undo when they take too much memory. The last one stays.
+    fn forget_oldest(&mut self) {
+        while self.held + self.done.len() * size_of::<Edit>() > HISTORY && self.done.len() > 1 {
+            self.held -= self.done.pop_front().map_or(0, |edit| edit.held);
+            self.saved = self.saved.and_then(|saved| saved.checked_sub(1));
+        }
+    }
+
     /// Puts `new` in the place of `old`, which is the text at `at`.
-    fn apply(&mut self, at: usize, old: &str, new: &str) -> Change {
+    fn apply(&mut self, at: usize, old: &Text, new: &Text) -> Change {
         let lines = self.text.len_lines();
         let line = self.text.char_to_line(at);
-        self.text.remove(at..at + old.chars().count());
-        self.text.insert(at, new);
+        self.text.remove(at..at + old.chars());
+        new.insert_into(&mut self.text, at);
         self.revision += 1;
         // An edit between \r and \n also changes the line before.
         let first = line.min(self.text.char_to_line(at));
-        let breaks = |text: &str| text.contains(['\r', '\n']);
         Change {
             line: first,
-            lines_moved: lines != self.text.len_lines() || breaks(old) || breaks(new),
+            lines_moved: lines != self.text.len_lines() || old.has_line_endings() || new.has_line_endings(),
         }
     }
 
     pub fn undo(&mut self) -> Option<Change> {
-        let edit = self.done.pop()?;
+        let edit = self.done.pop_back()?;
         let change = self.apply(edit.at, &edit.inserted, &edit.removed);
+        self.held -= edit.held;
         self.selection = edit.before;
         self.undone.push(edit);
         self.closed = true;
@@ -289,8 +343,9 @@ impl Document {
     pub fn redo(&mut self) -> Option<Change> {
         let edit = self.undone.pop()?;
         let change = self.apply(edit.at, &edit.removed, &edit.inserted);
+        self.held += edit.held;
         self.selection = edit.after;
-        self.done.push(edit);
+        self.done.push_back(edit);
         self.closed = true;
         Some(change)
     }
@@ -406,6 +461,36 @@ impl Document {
     }
 }
 
+/// A text with the line endings of the document that it goes to.
+pub struct Paste {
+    text: Builder,
+    ending: &'static str,
+    after_return: bool,
+}
+
+impl Paste {
+    pub fn push(&mut self, part: &str) {
+        // A pair may be split between two parts.
+        let mut from = usize::from(self.after_return && part.starts_with('\n'));
+        for at in memchr2_iter(b'\r', b'\n', part.as_bytes()) {
+            if at < from {
+                continue;
+            }
+            self.text.push(&part[from..at]);
+            self.text.push(self.ending);
+            from = at + if part[at..].starts_with("\r\n") { 2 } else { 1 };
+        }
+        self.text.push(&part[from..]);
+        if !part.is_empty() {
+            self.after_return = part.ends_with('\r');
+        }
+    }
+
+    pub fn finish(self) -> Text {
+        self.text.finish().into()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     Space,
@@ -431,7 +516,7 @@ mod tests {
     use crate::search::{Options, Query};
 
     fn document(text: &str) -> Document {
-        Document::new(format::decode(text.as_bytes()))
+        Document::new(crate::format::decode(text.as_bytes()))
     }
 
     fn type_in(document: &mut Document, text: &str) {
@@ -517,7 +602,22 @@ mod tests {
         let mut d = document("a\nb\n");
         d.insert("1\r\n2\r3\n", Kind::Other);
         assert_eq!(d.text(), "1\n2\n3\na\nb\n");
-        assert_eq!(Document::default().with_own_line_endings("\n"), "\r\n");
+        d.undo();
+        assert_eq!(d.text(), "a\nb\n");
+        // A long text comes in parts, which may end anywhere.
+        let text = "ção\r\n\r\r\n\n".repeat(50);
+        let expected = "ção\r\n\r\n\r\n\r\n".repeat(50);
+        for size in 1..9 {
+            let mut d = Document::default();
+            let mut paste = d.paste();
+            let chars: Vec<char> = text.chars().collect();
+            for part in chars.chunks(size) {
+                paste.push(&part.iter().collect::<String>());
+                paste.push("");
+            }
+            d.insert_text(paste.finish(), Kind::Other);
+            assert_eq!(d.text(), expected.as_str(), "in parts of {size}");
+        }
     }
 
     #[test]
@@ -587,6 +687,59 @@ mod tests {
         d.replace_all(replaced);
         assert_eq!((d.text().to_string().as_str(), d.selection().head), (", \nre fim", 2));
         assert_eq!(work(&d, "x"), None);
+    }
+
+    #[test]
+    fn the_history_does_not_grow_without_end() {
+        let mut d = document("");
+        type_in(&mut d, "ab ");
+        d.mark_saved();
+        for n in 0..10 {
+            d.select(Selection {
+                anchor: 0,
+                head: d.len(),
+            });
+            d.insert(&char::from(b'a' + n).to_string().repeat(1500), Kind::Other);
+        }
+        // Four times 1500 bytes fit, and the text itself does not count.
+        for n in (5..9).rev() {
+            assert!(d.undo().is_some());
+            assert_eq!(d.text().char(0), char::from(b'a' + n));
+        }
+        assert!(d.undo().is_none());
+        assert!(d.is_modified(), "the saved text cannot come back");
+        for _ in 0..4 {
+            assert!(d.redo().is_some());
+        }
+        assert_eq!((d.text().char(0), d.len()), ('j', 1500));
+
+        // The last step can be undone, whatever its size is.
+        let mut d = document(&"line\n".repeat(5000));
+        d.select(Selection {
+            anchor: 0,
+            head: 25_000,
+        });
+        d.insert("x", Kind::Typing);
+        assert_eq!(d.text(), "x");
+        d.undo();
+        assert_eq!(d.len(), 25_000);
+        assert!(!d.is_modified());
+    }
+
+    #[test]
+    fn nothing_for_nothing_is_not_an_edit() {
+        let mut d = document("a");
+        d.insert("", Kind::Other);
+        assert!(!d.is_modified() && d.undo().is_none());
+    }
+
+    #[test]
+    fn a_selection_comes_back_to_a_file_that_changed() {
+        let mut d = document("ab\r\ncd");
+        for (at, expected) in [(0, 0), (2, 2), (3, 2), (4, 4), (6, 6), (7, 6), (usize::MAX, 6)] {
+            d.restore(Selection::caret(at));
+            assert_eq!(d.selection(), Selection::caret(expected));
+        }
     }
 
     #[test]

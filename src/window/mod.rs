@@ -10,21 +10,22 @@ mod system;
 
 use app::{App, Command, Part};
 use notepad_rs::{
+    document::Kind,
     search::Step,
     session::{Session, Store},
 };
 use std::{
     cell::{Cell, RefCell},
+    ffi::{OsStr, OsString},
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
-    thread,
+    path::PathBuf,
 };
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
@@ -38,6 +39,10 @@ use windows::{
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Files that wait for `app::GIVEN`.
+    static GIVEN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// The window is about to end, and takes no more files.
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
     /// What had the keyboard when the window was last in use.
     static FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
@@ -54,21 +59,48 @@ fn data_folder() -> PathBuf {
         return folder.into();
     }
     let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    local.join("notepad.rs")
+    let folder = local.join("notepad.rs");
+    // Run as administrator, the program has a window of its own. In the one that is already open,
+    // it could not save what the user has no rights to change.
+    if system::is_elevated() {
+        folder.join("administrator")
+    } else {
+        folder
+    }
 }
 
-/// Sends the files to the window that is already open. Two of them would write the same session.
-fn give_to_open_window(class: &HSTRING, files: &[PathBuf]) -> bool {
-    let mut window = None;
-    // The other one may be starting or closing.
-    for _ in 0..40 {
-        window = unsafe { FindWindowW(class, None) }.ok();
-        if window.is_some() {
-            break;
+/// Two programs would write over the same session. True when this is the only one. When there is
+/// another, its window gets the files.
+fn is_only_one(class: &HSTRING, files: &[PathBuf]) -> Result<bool> {
+    unsafe {
+        // Whoever has the mutex has the session, until the program ends, in whatever way it does.
+        let mutex = CreateMutexW(None, false, class);
+        // In milliseconds. The other one may be starting or closing.
+        for wait in std::iter::once(0).chain([50; 200]) {
+            match mutex {
+                Ok(mutex) if [WAIT_OBJECT_0, WAIT_ABANDONED].contains(&WaitForSingleObject(mutex, wait)) => {
+                    return Ok(true);
+                }
+                Ok(_) => {}
+                // There is one, which this program has no rights to open.
+                Err(_) => Sleep(wait),
+            }
+            if let Ok(window) = FindWindowW(class, None) {
+                match give(window, files) {
+                    Some(true) => return Ok(false),
+                    None if IsWindow(Some(window)).as_bool() => break,
+                    // It is closing.
+                    _ => {}
+                }
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let Some(window) = window else { return false };
+    Err(Error::new(E_FAIL, "The window that is already open does not answer."))
+}
+
+/// Whether the window took the files, or None when it does not answer. For a window that ends before
+/// it sees the message, Windows gives 0 as if that was the answer.
+fn give(window: HWND, files: &[PathBuf]) -> Option<bool> {
     let mut paths: Vec<u16> = Vec::new();
     for file in files {
         paths.extend(file.as_os_str().encode_wide().chain([0]));
@@ -82,28 +114,27 @@ fn give_to_open_window(class: &HSTRING, files: &[PathBuf]) -> bool {
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
         let _ = AllowSetForegroundWindow(process);
-        SendMessageW(
-            window,
-            WM_COPYDATA,
-            Some(WPARAM(0)),
-            Some(LPARAM(&raw const data as isize)),
-        );
+        let (w, l) = (WPARAM(0), LPARAM(&raw const data as isize));
+        let mut taken = 0;
+        let sent = SendMessageTimeoutW(window, WM_COPYDATA, w, l, SMTO_ABORTIFHUNG, 10_000, Some(&mut taken));
+        (sent.0 != 0).then_some(taken != 0)
     }
-    true
 }
 
 pub fn run() {
     if let Err(error) = start() {
         system::message(
             HWND::default(),
-            &format!("notepad.rs could not start.\n\n{error}"),
+            &format!("notepad.rs could not start.\n\n{}", error.message()),
             MB_OK,
         );
     }
 }
 
 fn start() -> Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    // Names of files may not be valid text, which `args` does not accept.
+    let first = std::env::args_os().nth(1);
+    match first.as_deref().and_then(OsStr::to_str) {
         Some("--register") => return register::add(),
         Some("--unregister") => return register::remove(),
         _ => {}
@@ -117,13 +148,10 @@ fn start() -> Result<()> {
     let mut hash = DefaultHasher::new();
     folder.hash(&mut hash);
     let class = HSTRING::from(format!("notepad.rs-{:x}", hash.finish()));
-    let _only = unsafe { CreateMutexW(None, false, &class)? };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && give_to_open_window(&class, &files) {
+    if !is_only_one(&class, &files)? {
         return Ok(());
     }
 
-    // This takes about as long as making and showing the window, which goes on meanwhile.
-    let tools = thread::spawn(paint::Tools::new);
     let session = Store::new(folder.clone()).load();
     unsafe {
         let module = GetModuleHandleW(None)?;
@@ -154,25 +182,22 @@ fn start() -> Result<()> {
             None,
         )?;
         let show = place(window, &session);
-        let app = App::new(window, folder, session)?;
+        let app = App::new(window, folder, session, &files)?;
         APP.with(|state| *state.borrow_mut() = Some(app));
-        for file in &files {
-            with(|app| app.open(file));
-        }
         DragAcceptFiles(window, true);
         fit(window);
         let _ = ShowWindow(window, show);
-        let tools = tools.join().expect("this thread does not panic")?;
-        with(|app| app.start_drawing(tools));
+        let _ = UpdateWindow(window);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        // Direct2D has to go while its libraries are still loaded.
+        // DirectWrite has to go while its library is still loaded.
         panel::release();
         drop(APP.with(|state| state.borrow_mut().take()));
+        paint::release();
     }
     Ok(())
 }
@@ -268,6 +293,23 @@ fn command(window: HWND, command: Command) {
         Command::Exit => unsafe {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
+        // Other programs take part in these, and the window may get messages meanwhile.
+        Command::Cut | Command::Copy => {
+            let text = with(|app| app.selected()).flatten();
+            if text.is_some_and(|text| system::copy(window, &text)) && command == Command::Cut {
+                with(|app| app.command(Command::Delete));
+            }
+        }
+        Command::Paste => {
+            let Some(mut paste) = with(|app| app.doc().paste()) else {
+                return;
+            };
+            if system::paste(window, |part| paste.push(part)) {
+                with(|app| app.insert(paste.finish(), Kind::Other));
+            } else {
+                system::message(window, "There is not enough free memory for this text.", MB_OK);
+            }
+        }
         Command::Find => panel::open(window, false),
         Command::Replace => panel::open(window, true),
         Command::FindNext | Command::FindPrevious => {
@@ -576,10 +618,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             WM_ERASEBKGND => Some(1),
             WM_PAINT => with(|app| app.paint()).map(|_| 0),
             WM_PRINTCLIENT => {
-                with(|app| {
-                    app.paint();
-                    app.print(HDC(w.0 as _));
-                });
+                with(|app| app.print(HDC(w.0 as _)));
                 Some(0)
             }
             WM_SIZE => {
@@ -612,30 +651,36 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 rescale(w.0 as u32);
                 Some(0)
             }
-            WM_SETTINGCHANGE if l.0 != 0 && PCWSTR(l.0 as _).as_wide() == w!("ImmersiveColorSet").as_wide() => {
-                with(|app| app.theme_changed());
+            // The theme, or how letters are drawn.
+            WM_SETTINGCHANGE => {
+                with(|app| app.look_changed());
                 panel::place();
                 None
             }
             WM_DROPFILES => {
                 let drop = HDROP(w.0 as _);
-                for n in 0..DragQueryFileW(drop, u32::MAX, None) {
+                let names = (0..DragQueryFileW(drop, u32::MAX, None)).map(|n| {
                     let mut name = vec![0; DragQueryFileW(drop, n, None) as usize + 1];
                     let length = DragQueryFileW(drop, n, Some(&mut name)) as usize;
-                    let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..length]));
-                    with(|app| app.open(&path));
-                }
+                    PathBuf::from(OsString::from_wide(&name[..length]))
+                });
+                let paths: Vec<PathBuf> = names.collect();
                 DragFinish(drop);
+                with(|app| app.open(&paths));
                 Some(0)
             }
+            // Between the decision to close and the end of the window, whoever starts has to wait.
+            WM_COPYDATA if CLOSING.get() => Some(0),
             WM_COPYDATA if l.0 != 0 => {
                 let data = &*(l.0 as *const COPYDATASTRUCT);
                 if data.dwData == 1 && data.cbData > 1 && !data.lpData.is_null() {
                     let text = std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2);
-                    for path in text.split(|unit| *unit == 0).filter(|path| !path.is_empty()) {
-                        let path = std::ffi::OsString::from_wide(path);
-                        with(|app| app.open(Path::new(&path)));
-                    }
+                    let paths = text.split(|unit| *unit == 0).filter(|path| !path.is_empty());
+                    let paths = paths.map(|path| PathBuf::from(OsString::from_wide(path)));
+                    // The other program waits for the answer, and the state may be in use. The
+                    // files are opened just after.
+                    GIVEN.with_borrow_mut(|given| given.extend(paths));
+                    let _ = PostMessageW(Some(window), app::GIVEN, WPARAM(0), LPARAM(0));
                 }
                 if IsIconic(window).as_bool() {
                     let _ = ShowWindow(window, SW_RESTORE);
@@ -647,12 +692,28 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 with(|app| app.take_answers());
                 Some(0)
             }
+            app::GIVEN => {
+                with(|app| app.open(&GIVEN.take()));
+                Some(0)
+            }
+            app::SAVED => {
+                with(|app| app.take_saved());
+                Some(0)
+            }
             app::NOTICE => {
-                for text in with(|app| std::mem::take(&mut app.notices)).unwrap_or_default() {
-                    system::message(window, &text, MB_OK);
+                let mut notices = with(|app| std::mem::take(&mut app.notices)).unwrap_or_default();
+                let more = notices.len().saturating_sub(5);
+                notices.truncate(5);
+                if more > 0 {
+                    notices.push(format!("And {more} more."));
+                }
+                if !notices.is_empty() {
+                    system::message(window, &notices.join("\n\n"), MB_OK);
                 }
                 Some(0)
             }
+            // Another start gave files just before: they are opened, instead of being lost.
+            WM_CLOSE if GIVEN.with_borrow(|given| !given.is_empty()) => Some(0),
             WM_CLOSE => {
                 // Closing never asks about unsaved text, unless it could not be kept.
                 if let Some(Err(error)) = with(|app| app.keep_now()) {
@@ -663,6 +724,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                         return Some(0);
                     }
                 }
+                CLOSING.set(true);
                 let _ = DestroyWindow(window);
                 Some(0)
             }

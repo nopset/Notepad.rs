@@ -6,21 +6,24 @@
 mod search;
 
 use super::{
-    page::{Page, View},
-    paint::{self, Canvas, DARK, LIGHT, Surface, Theme, Tools, rect},
+    page::{Page, Shown, View},
+    paint::{self, Canvas, DARK, LIGHT, Theme, rect},
     system::{self, Row, State},
 };
 use notepad_rs::{
     document::{Change, Document, Kind, Selection},
+    format::Encoding,
     load::{Loaded, load},
-    session::{self, Saver, Session, Store},
+    session::{self, Saved, Saver, Session, Store},
+    text::Text,
 };
 use ropey::Rope;
 use std::{
-    fs, io,
+    fs::{self, File},
+    io,
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::Receiver,
+    sync::mpsc::TryRecvError,
     time::UNIX_EPOCH,
 };
 use windows::{
@@ -42,6 +45,10 @@ pub const NOTICE: u32 = WM_APP;
 pub const ANSWER: u32 = WM_APP + 1;
 #[cfg(debug_assertions)]
 pub const RESCALE: u32 = WM_APP + 2;
+/// Posted by the thread that writes the session when it is on the disk.
+pub const SAVED: u32 = WM_APP + 3;
+/// Posted to open the files that another start of the program gave to this one.
+pub const GIVEN: u32 = WM_APP + 4;
 
 const CLOSED: usize = 20;
 /// In percent.
@@ -199,7 +206,9 @@ impl Tab {
 
 struct Closed {
     tab: session::Tab,
+    /// Only until it is on the disk.
     text: Option<Rope>,
+    /// The text was sent to the disk.
     kept: bool,
 }
 
@@ -212,11 +221,11 @@ pub struct App {
     next_id: u64,
     store: Store,
     saver: Saver,
-    answers: Vec<Receiver<io::Result<()>>>,
+    /// What was sent to the disk and is not there yet.
+    saving: Vec<Saved>,
     keeping: bool,
 
     write: IDWriteFactory,
-    surface: Surface,
     page: Page,
     label: IDWriteTextFormat,
     status: IDWriteTextFormat,
@@ -239,13 +248,12 @@ pub struct App {
     wheel: i32,
     wheel_across: i32,
 
+    /// What moves in the scrollbar, where it was last drawn. None when all text is in view.
+    thumb: Option<RECT>,
     zoom: u32,
     search: search::Search,
     /// The panel to find text, which is a window of its own over this one.
     panel: Option<(HWND, RECT)>,
-    /// What must be drawn again below the panel. Windows does not ask for what is not seen, but
-    /// scrolling brings it into view.
-    covered: Option<RECT>,
 }
 
 /// The font of the text and the height of its rows.
@@ -262,7 +270,8 @@ fn label_fonts(write: &IDWriteFactory, scale: f32) -> Result<(IDWriteTextFormat,
 }
 
 impl App {
-    pub fn new(window: HWND, folder: PathBuf, session: Session) -> Result<Self> {
+    /// Opens the last session, and in front of it the files that the program was started with.
+    pub fn new(window: HWND, folder: PathBuf, session: Session, files: &[PathBuf]) -> Result<Self> {
         let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let zoom = session.zoom.unwrap_or(ZOOM.1).clamp(ZOOM.0, ZOOM.2);
@@ -288,11 +297,10 @@ impl App {
                 })
                 .collect(),
             store: Store::new(folder.clone()),
-            saver: Saver::new(Store::new(folder)),
-            answers: Vec::new(),
+            saver: Saver::new(Store::new(folder), post(window, SAVED)),
+            saving: Vec::new(),
             keeping: false,
             write,
-            surface: Surface::new(window, None),
             page,
             label,
             status,
@@ -311,22 +319,20 @@ impl App {
             clicks: (0, 0, POINT::default()),
             wheel: 0,
             wheel_across: 0,
+            thumb: None,
             zoom,
             search: search::Search::default(),
             panel: None,
-            covered: None,
         };
         if app.tabs.is_empty() {
             app.add_blank();
         }
-        app.activate(session.active);
+        // The text of the last active tab is not read when a file goes in front of it.
+        app.active = session.active.min(app.tabs.len() - 1);
+        if !app.open(files) {
+            app.activate(app.active);
+        }
         Ok(app)
-    }
-
-    /// Draws from now on, starting with everything.
-    pub fn start_drawing(&mut self, tools: Tools) {
-        self.surface.tools = Some(tools);
-        self.redraw_all();
     }
 
     fn px(&self, size: i32) -> i32 {
@@ -396,7 +402,7 @@ impl App {
             return Part::None;
         }
         if y >= self.bar_height() {
-            let bar = inside(self.scrollbar()) && self.thumb().is_some();
+            let bar = inside(self.scrollbar()) && self.thumb.is_some();
             return if bar { Part::Scrollbar } else { Part::Text };
         }
         if x < self.px(42) {
@@ -423,36 +429,29 @@ impl App {
 
     // Drawing again
 
-    fn redraw(&mut self, area: RECT) {
-        if let Some((_, panel)) = self.panel {
-            let (mut below, mut whole) = (RECT::default(), RECT::default());
-            unsafe {
-                if IntersectRect(&mut below, &area, &panel).as_bool() {
-                    let before = self.covered.unwrap_or_default();
-                    let _ = UnionRect(&mut whole, &before, &below);
-                    self.covered = Some(whole);
-                }
-            }
-        }
+    fn redraw(&self, area: RECT) {
         unsafe {
             let _ = InvalidateRect(Some(self.window), Some(&area), false);
         }
     }
 
-    pub fn redraw_all(&mut self) {
+    pub fn redraw_all(&self) {
         self.redraw(rect(0, 0, self.width, self.height));
     }
 
-    pub fn redraw_bar(&mut self) {
+    pub fn redraw_bar(&self) {
         self.redraw(rect(0, 0, self.width, self.bar_height()));
     }
 
-    fn redraw_page(&mut self) {
+    fn redraw_page(&self) {
         self.redraw(rect(0, self.bar_height(), self.width, self.height));
     }
 
     /// Rows of the page, from one side of the window to the scrollbar.
-    fn redraw_rows(&mut self, top: i32, bottom: i32) {
+    fn redraw_rows(&self, top: i32, bottom: i32) {
+        if self.page.tall {
+            return self.redraw_page();
+        }
         let area = self.text_area();
         let (top, bottom) = ((area.top + top).max(area.top), (area.top + bottom).min(area.bottom));
         if top < bottom {
@@ -483,14 +482,12 @@ impl App {
         self.page.resize(area.right - area.left, area.bottom - area.top);
         let (doc, view, page) = self.parts();
         page.settle(doc, view);
-        if self.surface.resize(width, height) {
-            self.redraw_all();
-        }
+        self.redraw_all();
         self.place_caret();
     }
 
     pub fn minimized(&mut self) {
-        self.surface.release();
+        paint::release();
         self.width = 0;
     }
 
@@ -570,107 +567,115 @@ impl App {
         }
         self.uncover_caret();
         self.place_caret();
+        // Without the keyboard, the caret only shows while there is a panel.
+        self.wake_caret();
     }
 
-    pub fn theme_changed(&mut self) {
-        let dark = system::is_dark();
-        system::set_dark(self.window, dark);
-        self.theme = if dark { &DARK } else { &LIGHT };
+    pub fn look_changed(&mut self) {
+        let theme = if system::is_dark() { &DARK } else { &LIGHT };
+        if !std::ptr::eq(theme, self.theme) {
+            self.theme = theme;
+            system::set_dark(self.window, std::ptr::eq(theme, &DARK));
+        }
+        paint::release();
         self.redraw_all();
-    }
-
-    pub fn print(&self, dc: HDC) {
-        self.surface.print(dc);
     }
 
     /// Draws the parts of the window that Windows has marked, each by itself.
     pub fn paint(&mut self) {
-        let mut parts = Vec::new();
+        let mut paint = PAINTSTRUCT::default();
         unsafe {
-            let region = CreateRectRgn(0, 0, 0, 0);
-            GetUpdateRgn(self.window, region, false);
-            let size = GetRegionData(region, 0, None);
-            let mut data = vec![0u64; (size as usize).div_ceil(8)];
-            if size > 0 && GetRegionData(region, size, Some(data.as_mut_ptr().cast())) == size {
-                let header = &*data.as_ptr().cast::<RGNDATAHEADER>();
-                let first = data.as_ptr().cast::<u8>().add(header.dwSize as usize).cast::<RECT>();
-                parts.extend_from_slice(std::slice::from_raw_parts(first, header.nCount as usize));
+            let dc = BeginPaint(self.window, &mut paint);
+            for part in paint::marked(dc, paint.rcPaint) {
+                self.draw(dc, part);
             }
-            let _ = DeleteObject(region.into());
-            let _ = ValidateRect(Some(self.window), None);
-        }
-        parts.extend(self.covered.take());
-        for part in parts {
-            let part = rect(
-                part.left.max(0),
-                part.top.max(0),
-                part.right.min(self.width),
-                part.bottom.min(self.height),
-            );
-            if part.left < part.right && part.top < part.bottom {
-                self.draw(part);
-            }
+            let _ = EndPaint(self.window, &paint);
         }
     }
 
-    fn draw(&mut self, part: RECT) {
+    /// Draws the window for whoever asks Windows for a picture of it.
+    pub fn print(&mut self, dc: HDC) {
+        self.draw(dc, rect(0, 0, self.width, self.height));
+    }
+
+    fn draw(&mut self, dc: HDC, part: RECT) {
         let area = self.text_area();
+        let has_scrollbar = part.right > self.scrollbar().left && part.bottom > self.scrollbar().top;
         let (doc, view, page) = self.parts();
-        let shown = if part.bottom > area.top && part.top < area.bottom {
+        let shown = if has_scrollbar || (part.bottom > area.top && part.top < area.bottom) {
             page.shown(doc, view)
         } else {
             Vec::new()
         };
-        let theme = self.theme;
-        let text_left = area.left - self.tabs[self.active].view.left;
-        let (doc, selected) = (self.doc(), self.doc().selection().range());
-        self.surface.draw(part, |canvas| {
-            canvas.fill(part, theme.paper);
-            for (_, y, piece) in shown {
-                let y = area.top + y;
-                if y >= part.bottom || y + piece.height <= part.top {
-                    continue;
-                }
-                let (start, end) = (piece.start(), piece.start() + piece.len);
-                let (from, to) = (selected.start.max(start), selected.end.min(end));
-                if from < to {
-                    for spot in piece.areas(from - start, to - start) {
-                        let (left, top) = (text_left as f32 + spot.left, y + spot.top.round() as i32);
-                        let right = (left + spot.width).ceil() as i32;
-                        canvas.fill(rect(left as i32, top, right, top + self.page.row), theme.selection);
-                    }
-                }
-                // A selected line ending shows as a small mark, also in an empty line.
-                if selected.start <= end && selected.end > end && doc.line_end(doc.line_of(start)) == end {
-                    let at = piece.areas(piece.len, piece.len);
-                    let (x, top) = at.first().map_or((0.0, 0.0), |spot| (spot.left, spot.top));
-                    let (left, top) = (text_left + x as i32, y + top.round() as i32);
-                    canvas.fill(rect(left, top, left + self.px(6), top + self.page.row), theme.selection);
-                }
-                canvas.layout(text_left, y, &piece.layout, theme.ink);
-            }
-            if text_left < area.left {
-                // Past the side, text stops where the margin starts.
-                canvas.fill(rect(0, area.top, area.left - self.px(2), area.bottom), theme.paper);
-            }
-            if let Some(caret) = self
-                .caret
-                .filter(|_| self.caret_on && (self.focused || self.panel.is_some()))
-            {
-                canvas.fill(caret, theme.rust);
-            }
-            // Rows that are half in view do not go over the rest of the window.
-            if part.top < area.top {
-                canvas.fill(rect(0, self.bar_height(), self.width, area.top), theme.paper);
-                self.draw_bar(canvas);
-            }
-            if part.bottom > area.bottom {
-                self.draw_status(canvas);
-            }
-            if part.right > self.scrollbar().left {
+        if has_scrollbar {
+            self.thumb = self.find_thumb(&shown);
+        }
+        // Each of the three has strips of its own, so that nothing goes over into the next one.
+        let between = |top: i32, bottom: i32| {
+            let (left, right) = (part.left.max(0), part.right.min(self.width));
+            rect(left, part.top.max(top), right, part.bottom.min(bottom))
+        };
+        let below = area.bottom.max(area.top);
+        let with_scrollbar = |canvas: &Canvas| {
+            if has_scrollbar {
                 self.draw_scrollbar(canvas);
             }
+        };
+        paint::draw(&self.write, dc, between(0, area.top), |canvas| {
+            self.draw_bar(canvas);
+            // The shapes of the tabs go on below the bar.
+            canvas.fill(rect(0, self.bar_height(), self.width, area.top), self.theme.paper);
+            with_scrollbar(canvas);
         });
+        paint::draw(&self.write, dc, between(area.top, below), |canvas| {
+            self.draw_text(canvas, &shown);
+            with_scrollbar(canvas);
+        });
+        paint::draw(&self.write, dc, between(below, self.height), |canvas| {
+            self.draw_status(canvas);
+            with_scrollbar(canvas);
+        });
+    }
+
+    fn draw_text(&self, canvas: &Canvas, shown: &[Shown]) {
+        let (theme, area, part) = (self.theme, self.text_area(), canvas.area);
+        let text_left = area.left - self.tabs[self.active].view.left;
+        let (doc, selected) = (self.doc(), self.doc().selection().range());
+        canvas.fill(part, theme.paper);
+        for (_, y, piece) in shown {
+            let y = area.top + y;
+            let (up, down) = piece.over;
+            if y - up >= part.bottom || y + piece.height + down <= part.top {
+                continue;
+            }
+            let (start, end) = (piece.start(), piece.start() + piece.len);
+            let (from, to) = (selected.start.max(start), selected.end.min(end));
+            if from < to {
+                for spot in piece.areas(from - start, to - start) {
+                    let (left, top) = (text_left as f32 + spot.left, y + spot.top.round() as i32);
+                    let right = (left + spot.width).ceil() as i32;
+                    canvas.fill(rect(left as i32, top, right, top + self.page.row), theme.selection);
+                }
+            }
+            // A selected line ending shows as a small mark, also in an empty line.
+            if selected.start <= end && selected.end > end && doc.line_end(doc.line_of(start)) == end {
+                let at = piece.areas(piece.len, piece.len);
+                let (x, top) = at.first().map_or((0.0, 0.0), |spot| (spot.left, spot.top));
+                let (left, top) = (text_left + x as i32, y + top.round() as i32);
+                canvas.fill(rect(left, top, left + self.px(6), top + self.page.row), theme.selection);
+            }
+            canvas.layout(text_left, y, &piece.layout, theme.ink, piece.tall);
+        }
+        if text_left < area.left {
+            // Past the side, text stops where the margin starts.
+            canvas.fill(rect(0, area.top, area.left - self.px(2), area.bottom), theme.paper);
+        }
+        if let Some(caret) = self
+            .caret
+            .filter(|_| self.caret_on && (self.focused || self.panel.is_some()))
+        {
+            canvas.fill(caret, theme.rust);
+        }
     }
 
     fn draw_status(&self, canvas: &Canvas) {
@@ -693,7 +698,7 @@ impl App {
 
     fn draw_scrollbar(&self, canvas: &Canvas) {
         canvas.fill(self.scrollbar(), self.theme.paper);
-        if let Some(thumb) = self.thumb() {
+        if let Some(thumb) = self.thumb {
             let held = self.hover == Part::Scrollbar || matches!(self.drag, Drag::Scroll(_));
             let color = if held { self.theme.soft } else { self.theme.hover };
             canvas.fill_round(thumb, self.px(3) as f32, color);
@@ -707,12 +712,15 @@ impl App {
         canvas.fill(rect(0, 0, self.width, height), theme.bar);
         for (n, tab) in self.tabs.iter().enumerate() {
             let area = self.tab_area(n);
+            if !canvas.shows(area) {
+                continue;
+            }
             let (active, over) = (
                 n == self.active,
                 matches!(self.hover, Part::Tab(t) | Part::CloseTab(t) if t == n),
             );
             if active || over {
-                // The lower corners are below the bar.
+                // The lower corners are below the bar, where they do not show.
                 let shape = rect(area.left, area.top, area.right, area.bottom + self.px(8));
                 canvas.fill_round(shape, unit(7.0), if active { theme.paper } else { theme.hover });
             }
@@ -804,40 +812,25 @@ impl App {
 
     // Scrolling
 
-    /// The scrollbar counts lines and not rows: counting rows would need the layout of all text.
-    fn thumb(&self) -> Option<RECT> {
+    fn find_thumb(&self, shown: &[Shown]) -> Option<RECT> {
         let view = &self.tabs[self.active].view;
-        let lines = self.doc().lines() as f64;
-        let fit = f64::from(self.page.height / self.page.row);
-        let below = lines - view.top.0 as f64;
-        if view.top == (0, 0) && view.offset <= 0 && lines <= fit && self.doc().len() < 2000 {
-            return None;
-        }
+        let (part, place) = self.page.in_view(self.doc(), view, shown)?;
         let area = self.scrollbar();
         let (top, height) = (area.top + self.px(4), area.bottom - area.top - self.px(8));
-        let size = ((f64::from(height) * fit / (lines + fit)) as i32)
+        let size = ((f64::from(height) * part / (1.0 + part)) as i32)
             .max(self.px(28))
             .min(height);
-        let last = (lines - fit).max(1.0);
-        let place = if below <= 0.0 {
-            1.0
-        } else {
-            (view.top.0 as f64 / last).min(1.0)
-        };
         let top = top + (f64::from(height - size) * place) as i32;
         Some(rect(area.left + self.px(3), top, area.right - self.px(3), top + size))
     }
 
     fn drag_thumb(&mut self, y: i32, grab: i32) {
-        let Some(thumb) = self.thumb() else { return };
+        let Some(thumb) = self.thumb else { return };
         let area = self.scrollbar();
         let room = (area.bottom - area.top - self.px(8) - (thumb.bottom - thumb.top)).max(1);
         let place = f64::from(y - grab - area.top - self.px(4)) / f64::from(room);
-        let last = self.doc().lines() as f64 - f64::from(self.page.height / self.page.row);
-        let line = (place.clamp(0.0, 1.0) * last.max(0.0)).round() as usize;
         let (doc, view, page) = self.parts();
-        (view.top, view.offset) = ((line, 0), 0);
-        page.settle(doc, view);
+        page.go_to(doc, view, place);
         self.redraw_page();
         self.place_caret();
     }
@@ -855,22 +848,21 @@ impl App {
             return;
         }
         let area = self.text_area();
-        let height = area.bottom - area.top;
-        let waiting = self.covered.is_some() || unsafe { GetUpdateRect(self.window, None, false) }.as_bool();
-        if by.abs() >= height || waiting {
-            self.redraw_page();
-            return;
+        let moving = rect(0, area.top, self.scrollbar().left, area.bottom);
+        // Windows marks what came into view, also from below the panel.
+        let moved = by.abs() < area.bottom - area.top
+            && !self.page.tall
+            && !unsafe { GetUpdateRect(self.window, None, false) }.as_bool()
+            && unsafe {
+                let (area, window) = (Some(&raw const moving), self.window);
+                ScrollWindowEx(window, 0, -by, area, area, None, None, SW_INVALIDATE) != 0
+            };
+        if !moved {
+            return self.redraw_page();
         }
-        self.surface
-            .shift(rect(0, area.top, self.scrollbar().left, area.bottom), by);
         if let Some(caret) = &mut self.caret {
             caret.top -= by;
             caret.bottom -= by;
-        }
-        if by > 0 {
-            self.redraw_rows(height - by, height);
-        } else {
-            self.redraw_rows(0, -by);
         }
         self.redraw(self.scrollbar());
     }
@@ -924,19 +916,24 @@ impl App {
     // The caret
 
     /// Draws the caret where it is now, and tells Windows, which puts there the window of input
-    /// methods and the emoji panel.
+    /// methods and the emoji panel. Comes after all that moves the text, and so the scrollbar is
+    /// also looked at here.
     fn place_caret(&mut self) {
         let area = self.text_area();
         let (width, inset) = (self.px(2).max(1), self.px(2));
         let (doc, view, page) = self.parts();
         let row = page.row;
+        let shown = page.shown(doc, view);
         let place = page
-            .caret(doc, view)
+            .caret_among(&shown, doc, view)
             .filter(|(x, y)| *y > -row && *y < area.bottom - area.top && *x >= 0 && *x <= page.width);
         let caret = place.map(|(x, y)| {
             let (left, top) = (area.left + x - width / 2, area.top + y);
             rect(left, top + inset, left + width, top + row - inset)
         });
+        if self.find_thumb(&shown) != self.thumb {
+            self.redraw(self.scrollbar());
+        }
         if caret != self.caret {
             for area in [self.caret, caret].into_iter().flatten() {
                 self.redraw(area);
@@ -1059,6 +1056,8 @@ impl App {
 
     /// Runs an edit and draws only the lines that it changed.
     fn edit(&mut self, edit: impl FnOnce(&mut Document) -> Option<Change>) {
+        // The places that a selection with the mouse started from are not the same any more.
+        self.end_drag();
         let was_unsaved = self.tabs[self.active].is_unsaved();
         let (doc, view, page) = self.parts();
         let before = doc.selection();
@@ -1094,7 +1093,6 @@ impl App {
             self.redraw_rows(top, bottom);
         } else {
             self.redraw_rows(top.unwrap_or(0), i32::MAX / 2);
-            self.redraw(self.scrollbar());
         }
         if !before.is_empty() && !change.lines_moved {
             self.redraw_page();
@@ -1107,8 +1105,16 @@ impl App {
         self.keep_soon();
     }
 
-    pub fn insert(&mut self, text: &str, kind: Kind) {
-        self.edit(|doc| Some(doc.insert(text, kind)));
+    /// What is selected, which shares the memory of the text.
+    pub fn selected(&self) -> Option<Rope> {
+        let doc = self.doc();
+        (!doc.selection().is_empty()).then(|| doc.selected_text().into())
+    }
+
+    pub fn insert(&mut self, text: Text, kind: Kind) {
+        if !text.is_empty() {
+            self.edit(|doc| Some(doc.insert_text(text, kind)));
+        }
     }
 
     pub fn char(&mut self, unit: u16) {
@@ -1121,9 +1127,8 @@ impl App {
             _ => vec![unit],
         };
         match String::from_utf16_lossy(&pair).as_str() {
-            "\r" => self.insert("\n", Kind::Other),
-            "\t" => self.insert("\t", Kind::Typing),
-            text if text.chars().all(|c| !c.is_control()) => self.insert(text, Kind::Typing),
+            "\r" => self.insert(self.doc().line_ending.as_str().into(), Kind::Other),
+            text if text == "\t" || !text.contains(char::is_control) => self.insert(text.into(), Kind::Typing),
             _ => {}
         }
     }
@@ -1205,17 +1210,6 @@ impl App {
             Command::PreviousTab => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
             Command::Undo => self.edit(Document::undo),
             Command::Redo => self.edit(Document::redo),
-            Command::Cut | Command::Copy => {
-                let text = self.doc().selected_text();
-                if !text.is_empty() && system::copy(self.window, &text) && command == Command::Cut {
-                    self.edit(|doc| doc.delete_to(0));
-                }
-            }
-            Command::Paste => {
-                if let Some(text) = system::paste(self.window).filter(|text| !text.is_empty()) {
-                    self.insert(&text, Kind::Other);
-                }
-            }
             Command::Delete => {
                 self.key(VK_DELETE, false, false);
             }
@@ -1229,8 +1223,9 @@ impl App {
             Command::ZoomIn => self.set_zoom(self.zoom / 10 * 10 + 10),
             Command::ZoomOut => self.set_zoom(self.zoom.div_ceil(10) * 10 - 10),
             Command::ZoomReset => self.set_zoom(ZOOM.1),
-            // These need a dialog or the panel.
+            // These need a dialog, the clipboard or the panel.
             Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
+            Command::Cut | Command::Copy | Command::Paste => {}
             Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious | Command::SetDefault => {}
         }
     }
@@ -1321,10 +1316,14 @@ impl App {
     pub fn mouse_down(&mut self, x: i32, y: i32, shift: bool, time: i32) {
         let part = self.part_at(x, y);
         self.press(part);
+        if part != Part::Text {
+            // The next click on the text is a first one.
+            self.clicks.0 = 0;
+        }
         match part {
             Part::Tab(tab) => self.activate(tab),
             Part::Scrollbar => {
-                let Some(thumb) = self.thumb() else { return };
+                let Some(thumb) = self.thumb else { return };
                 let inside = y >= thumb.top && y < thumb.bottom;
                 let grab = if inside {
                     y - thumb.top
@@ -1450,34 +1449,18 @@ impl App {
 
     // Tabs
 
-    fn add(&mut self, name: String, path: Option<PathBuf>, stamp: Option<u64>, doc: Document) {
-        let id = self.next_id;
-        self.next_id += 1;
-        let (record, view) = (session::Tab::default(), View::default());
-        self.tabs.push(Tab {
-            id,
-            name,
-            path,
-            stamp,
-            doc: Some(doc),
-            record,
-            view,
-            kept: None,
-        });
-    }
-
     fn add_blank(&mut self) {
         let taken = |name: &String| self.tabs.iter().any(|tab| tab.name == *name);
         let names = (2..).map(|n| format!("Untitled {n}"));
         let name = std::iter::once("Untitled".to_owned())
             .chain(names)
             .find(|name| !taken(name));
-        self.add(
-            name.expect("there is always another number"),
-            None,
-            None,
-            Document::default(),
-        );
+        self.tabs.push(Tab::from_record(session::Tab {
+            id: self.next_id,
+            name: name.expect("there is always another number"),
+            ..Default::default()
+        }));
+        self.next_id += 1;
     }
 
     pub fn tell(&mut self, text: String) {
@@ -1499,6 +1482,11 @@ impl App {
             return true;
         };
         let kept = record.unsaved.then(|| self.store.text(record.id));
+        // Before reading, so that a change that comes in between is noticed when saving.
+        let stamp = match kept {
+            Some(_) => record.stamp,
+            None => path.as_deref().and_then(stamp),
+        };
         let read = match (kept, path) {
             (Some(Ok(text)), _) => {
                 let file = Loaded {
@@ -1514,15 +1502,13 @@ impl App {
         };
         match read {
             Ok(mut doc) => {
-                doc.select(Selection {
+                doc.restore(Selection {
                     anchor: record.anchor,
                     head: record.caret,
                 });
                 let tab = &mut self.tabs[tab];
                 tab.kept = tab.record.unsaved.then(|| doc.revision());
-                if !tab.record.unsaved {
-                    tab.stamp = tab.path.as_deref().and_then(stamp);
-                }
+                tab.stamp = stamp;
                 tab.doc = Some(doc);
                 true
             }
@@ -1532,37 +1518,54 @@ impl App {
                     "{} could not be opened.\n\n{error}",
                     record.path.as_ref().unwrap_or(&record.name)
                 ));
-                if record.unsaved {
-                    // Its text stays on the disk, and "Reopen closed tab" tries again.
-                    self.closed.push(Closed {
-                        tab: record,
-                        text: None,
-                        kept: true,
-                    });
-                }
+                // Its text stays on the disk, or its drive may come back: "Reopen closed tab"
+                // tries again.
+                self.remember(Closed {
+                    tab: record,
+                    text: None,
+                    kept: true,
+                });
                 false
             }
         }
     }
 
+    /// Remembers a closed tab, and forgets an old one, if possible one that is safe in its file.
+    fn remember(&mut self, closed: Closed) {
+        self.closed.push(closed);
+        if self.closed.len() > CLOSED {
+            let safe = self.closed.iter().position(|closed| !closed.tab.unsaved);
+            self.closed.remove(safe.unwrap_or(0));
+        }
+    }
+
+    fn show_title(&self) {
+        let title = HSTRING::from(format!("{} - notepad.rs", self.tabs[self.active].name));
+        unsafe {
+            let _ = SetWindowTextW(self.window, &title);
+        }
+    }
+
+    /// Shows a tab. When its text cannot be read, the tab goes and the one before stays.
     pub fn activate(&mut self, tab: usize) {
+        self.end_drag();
         let mut tab = tab.min(self.tabs.len() - 1);
         while !self.load(tab) {
             self.tabs.remove(tab);
             if self.tabs.is_empty() {
                 self.add_blank();
             }
-            tab = tab.min(self.tabs.len() - 1);
+            if tab < self.active {
+                self.active -= 1;
+            }
+            tab = self.active.min(self.tabs.len() - 1);
         }
         self.active = tab;
         self.page.forget();
         self.caret = None;
         let (doc, view, page) = self.parts();
         page.settle(doc, view);
-        let title = HSTRING::from(format!("{} - notepad.rs", self.tabs[tab].name));
-        unsafe {
-            let _ = SetWindowTextW(self.window, &title);
-        }
+        self.show_title();
         self.redraw_all();
         self.place_caret();
         self.wake_caret();
@@ -1573,30 +1576,22 @@ impl App {
     pub fn close(&mut self, tab: usize) {
         let closed = self.tabs.remove(tab);
         if !closed.is_blank() {
-            let text = closed
-                .doc
-                .as_ref()
-                .filter(|_| closed.is_unsaved())
-                .map(|doc| doc.text().clone());
-            let kept = text.is_none();
-            self.closed.push(Closed {
+            let doc = closed.doc.as_ref().filter(|_| closed.is_unsaved());
+            let text = doc.map(|doc| doc.text().clone());
+            let kept = doc.is_none_or(|doc| closed.kept == Some(doc.revision()));
+            self.remember(Closed {
                 tab: closed.record(),
                 text,
                 kept,
             });
-            if self.closed.len() > CLOSED {
-                self.closed.remove(0);
-            }
         }
         if self.tabs.is_empty() {
             self.add_blank();
         }
-        let next = if tab < self.active {
-            self.active - 1
-        } else {
-            self.active
-        };
-        self.activate(next);
+        if tab < self.active {
+            self.active -= 1;
+        }
+        self.activate(self.active);
     }
 
     fn reopen(&mut self) {
@@ -1615,7 +1610,7 @@ impl App {
                 encoding,
                 line_ending,
             });
-            doc.select(Selection {
+            doc.restore(Selection {
                 anchor: tab.record.anchor,
                 head: tab.record.caret,
             });
@@ -1626,53 +1621,85 @@ impl App {
     }
 
     fn find(&self, path: &Path) -> Option<usize> {
-        let same = |other: &PathBuf| other.as_os_str().eq_ignore_ascii_case(path.as_os_str());
+        let same = |other: &PathBuf| system::is_same_path(other, path);
         self.tabs.iter().position(|tab| tab.path.as_ref().is_some_and(same))
     }
 
-    pub fn open(&mut self, path: &Path) {
+    /// Opens files in tabs and goes to the last one. The others are read when they are shown.
+    /// False when there is none to go to.
+    pub fn open(&mut self, paths: &[PathBuf]) -> bool {
+        let last = paths.iter().filter_map(|path| self.open_tab(path)).last();
+        if let Some(tab) = last {
+            self.activate(tab);
+        }
+        last.is_some()
+    }
+
+    fn open_tab(&mut self, path: &Path) -> Option<usize> {
         let path = std::path::absolute(path).unwrap_or(path.to_owned());
         if let Some(tab) = self.find(&path) {
-            return self.activate(tab);
+            return Some(tab);
         }
-        let doc = match load(&path) {
-            Ok(file) => Document::loaded(file),
-            // A name that does not exist yet becomes a file when it is saved.
-            Err(error) if error.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {
-                Document::unsaved(Loaded {
+        let mut record = session::Tab {
+            id: self.next_id,
+            name: file_name(&path),
+            path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut doc = None;
+        match File::open(&path).and_then(|file| file.metadata()) {
+            Ok(_) => {}
+            // A name that does not exist yet becomes a file when it is saved. A link that leads
+            // nowhere has another number.
+            Err(error) if error.raw_os_error() == Some(2) && path.parent().is_some_and(Path::is_dir) => {
+                record.unsaved = true;
+                doc = Some(Document::unsaved(Loaded {
                     text: Rope::new(),
                     encoding: Default::default(),
                     line_ending: Default::default(),
-                })
+                }));
             }
-            Err(error) => return self.tell(format!("{} could not be opened.\n\n{error}", path.display())),
-        };
-        let blank = self.tabs[self.active].is_blank().then_some(self.active);
-        self.add(file_name(&path), Some(path.clone()), stamp(&path), doc);
-        let mut tab = self.tabs.len() - 1;
-        if let Some(blank) = blank {
-            // An untouched empty note gives its place to the file.
-            self.tabs.swap_remove(blank);
-            tab = blank;
+            Err(error) => {
+                let why = if path.is_dir() {
+                    "It is a folder.".to_owned()
+                } else {
+                    error.to_string()
+                };
+                self.tell(format!("{} could not be opened.\n\n{why}", path.display()));
+                return None;
+            }
         }
-        self.activate(tab);
+        self.next_id += 1;
+        let tab = Tab {
+            path: Some(path),
+            doc,
+            ..Tab::from_record(record)
+        };
+        if self.tabs[self.active].is_blank() {
+            // An untouched empty note gives its place to the file.
+            self.tabs[self.active] = tab;
+            return Some(self.active);
+        }
+        self.tabs.push(tab);
+        Some(self.tabs.len() - 1)
     }
 
     /// After the text of a tab was written to a file.
-    pub fn saved(&mut self, id: u64, path: PathBuf) {
+    pub fn saved(&mut self, id: u64, revision: u64, path: PathBuf, encoding: Encoding, stamp: Option<u64>) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
         tab.name = file_name(&path);
-        tab.stamp = stamp(&path);
+        tab.stamp = stamp;
         tab.path = Some(path);
         if let Some(doc) = &mut tab.doc {
-            doc.mark_saved();
+            doc.encoding = encoding;
+            // A dialog may have been open since the text was taken.
+            if doc.revision() == revision {
+                doc.mark_saved();
+            }
         }
-        let title = HSTRING::from(format!("{} - notepad.rs", tab.name));
-        unsafe {
-            let _ = SetWindowTextW(self.window, &title);
-        }
+        self.show_title();
         self.redraw_bar();
         self.keep_soon();
     }
@@ -1680,13 +1707,13 @@ impl App {
     // Keeping what is not saved
 
     /// Text is on the disk a second after it is typed, also if the computer turns off. The whole
-    /// text is written, so a very long one waits more: up to ten seconds.
+    /// text is written, so a very long one waits more: up to a minute.
     fn keep_soon(&mut self) {
         if !self.keeping {
             self.keeping = true;
             let megabytes = (self.doc().text().len_bytes() >> 20) as u32;
             unsafe {
-                SetTimer(Some(self.window), KEEP, 1000 + (megabytes * 100).min(9000), None);
+                SetTimer(Some(self.window), KEEP, (1000 + megabytes * 100).min(60_000), None);
             }
         }
     }
@@ -1696,18 +1723,15 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.window), KEEP);
         }
-        let mut failed = false;
-        self.answers.retain(|answer| match answer.try_recv() {
-            Ok(Ok(())) => false,
-            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                failed = true;
-                false
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
-        });
-        if failed {
-            self.send_all_again();
+        // With a slow disk, texts would wait in memory for their turn.
+        if self.saving.is_empty() {
+            self.send_to_disk();
+        } else {
+            self.keep_soon();
         }
+    }
+
+    fn send_to_disk(&mut self) {
         let mut texts = Vec::new();
         for tab in self.tabs.iter_mut().filter(|tab| tab.is_unsaved()) {
             if let Some(doc) = tab.doc.as_ref().filter(|doc| tab.kept != Some(doc.revision())) {
@@ -1722,24 +1746,76 @@ impl App {
             }
         }
         let session = self.session();
-        self.answers.push(self.saver.save(session, texts));
+        self.saving.push(self.saver.save(session, texts));
     }
 
-    fn send_all_again(&mut self) {
-        self.tabs.iter_mut().for_each(|tab| tab.kept = None);
-        self.closed.iter_mut().for_each(|closed| closed.kept = false);
+    /// Sees what is on the disk by now.
+    pub fn take_saved(&mut self) {
+        let mut answers = Vec::new();
+        self.saving.retain(|answer| match answer.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            answer => {
+                answers.push(answer.unwrap_or_else(|_| Err(stopped())));
+                false
+            }
+        });
+        if !matches!(self.saved_sessions(answers), Ok(true)) {
+            self.keep_soon();
+        }
+    }
+
+    /// Ok(false) when some of it must be sent again.
+    fn saved_sessions(&mut self, answers: Vec<io::Result<Vec<u64>>>) -> io::Result<bool> {
+        let mut all = true;
+        for answer in answers {
+            all &= self.saved_session(answer)?;
+        }
+        if self.saving.is_empty() {
+            // Closed tabs read their text from the disk if they are opened again.
+            for closed in self.closed.iter_mut().filter(|closed| closed.kept) {
+                closed.text = None;
+            }
+        }
+        Ok(all)
+    }
+
+    fn saved_session(&mut self, answer: io::Result<Vec<u64>>) -> io::Result<bool> {
+        let missing = match answer {
+            Ok(missing) => missing,
+            Err(error) => {
+                self.tabs.iter_mut().for_each(|tab| tab.kept = None);
+                self.closed.iter_mut().for_each(|closed| closed.kept = false);
+                return Err(error);
+            }
+        };
+        // Someone removed these files. What is still in memory goes there again.
+        let mut all = true;
+        for tab in self.tabs.iter_mut().filter(|tab| missing.contains(&tab.id)) {
+            tab.kept = None;
+            all &= tab.doc.is_none();
+        }
+        self.closed.retain_mut(|closed| {
+            if missing.contains(&closed.tab.id) {
+                closed.kept = false;
+                all &= closed.text.is_none();
+                return closed.text.is_some();
+            }
+            true
+        });
+        Ok(all)
     }
 
     /// Keeps everything and waits until it is on the disk.
     pub fn keep_now(&mut self) -> io::Result<()> {
-        self.keep();
-        for answer in std::mem::take(&mut self.answers) {
-            let answer = answer
-                .recv()
-                .unwrap_or_else(|_| Err(io::Error::other("the saving thread stopped")));
-            if let Err(error) = answer {
-                self.send_all_again();
-                return Err(error);
+        // Again when someone removed files that were there.
+        for _ in 0..3 {
+            self.send_to_disk();
+            let waiting = std::mem::take(&mut self.saving);
+            let answers = waiting
+                .into_iter()
+                .map(|answer| answer.recv().unwrap_or_else(|_| Err(stopped())));
+            if self.saved_sessions(answers.collect())? {
+                break;
             }
         }
         Ok(())
@@ -1767,6 +1843,18 @@ impl App {
     }
 }
 
+fn stopped() -> io::Error {
+    io::Error::other("the thread that writes stopped")
+}
+
+/// Posts a message from any thread.
+fn post(window: HWND, message: u32) -> impl Fn() + Send + Sync + 'static {
+    let window = window.0 as usize;
+    move || unsafe {
+        let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
+    }
+}
+
 fn unit_at(doc: &Document, at: usize, unit: u32) -> Range<usize> {
     match unit {
         1 => at..at,
@@ -1790,6 +1878,7 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// When a file was changed the last time, in milliseconds since 1970. None when there is no file.
 pub fn stamp(path: &Path) -> Option<u64> {
     let changed = fs::metadata(path).ok()?.modified().ok()?;
     Some(changed.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)

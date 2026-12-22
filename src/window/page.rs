@@ -9,7 +9,9 @@ use windows::{Win32::Graphics::DirectWrite::*, core::*};
 const PIECE: usize = 4096;
 
 /// A line, or a part of a very long one.
-type Place = (usize, usize);
+pub type Place = (usize, usize);
+/// A piece in view and its top edge.
+pub type Shown = (Place, i32, Rc<Piece>);
 
 pub struct Piece {
     pub layout: IDWriteTextLayout,
@@ -19,7 +21,25 @@ pub struct Piece {
     pub height: i32,
     /// Of its longest row.
     width: i32,
-    text: String,
+    /// Only when some characters are two UTF-16 units, as emoji are.
+    text: Option<String>,
+    /// Its ink may go over the rows above and below.
+    pub tall: bool,
+    /// How far the ink goes above the piece and below it.
+    pub over: (i32, i32),
+}
+
+/// Whether the ink of a character may leave its row, as the one of marks that go one over the
+/// other. All characters were measured, with rows of the height that is used here.
+fn may_be_tall(unit: u16) -> bool {
+    !matches!(unit,
+        // Latin, Greek, Cyrillic, Armenian, Korean,
+        0..=0x2FF | 0x370..=0x482 | 0x48A..=0x58F | 0x1100..=0x11FF | 0xAC00..=0xD7FF
+        // more Latin and Greek, punctuation and signs,
+        | 0x1E00..=0x20CF | 0x2100..=0x2DDF
+        // Chinese and Japanese, but not their marks, and emoji.
+        | 0x2E80..=0x3029 | 0x3030..=0x3098 | 0x309B..=0xA63F | 0xD840..=0xDFFF
+        | 0xF900..=0xFAFF | 0xD83C..=0xD83E | 0xFE00..=0xFE0F | 0xFF00..)
 }
 
 impl Piece {
@@ -29,16 +49,22 @@ impl Piece {
 
     /// DirectWrite counts UTF-16 units and the document counts characters.
     fn units(&self, chars: usize) -> u32 {
-        self.text.chars().take(chars).map(|c| c.len_utf16() as u32).sum()
+        match &self.text {
+            Some(text) => text.chars().take(chars).map(|c| c.len_utf16() as u32).sum(),
+            None => chars.min(self.len) as u32,
+        }
     }
 
     fn chars(&self, units: u32) -> usize {
+        let Some(text) = &self.text else {
+            return (units as usize).min(self.len);
+        };
         let mut seen = 0;
         let before = |c: &char| {
             seen += c.len_utf16() as u32;
             seen <= units
         };
-        self.text.chars().take_while(before).count()
+        text.chars().take_while(before).count()
     }
 
     /// Left edge and top of a character, or the right edge when `trailing`.
@@ -93,6 +119,8 @@ pub struct Page {
     /// Empty pixels that may be scrolled in above the text, so that nothing covers its start.
     pub lead: i32,
     pub wrap: bool,
+    /// Some line that was in view has ink outside of its rows, so rows cannot be drawn alone.
+    pub tall: bool,
     pieces: HashMap<Place, Rc<Piece>>,
 }
 
@@ -106,6 +134,7 @@ impl Page {
             height: 1,
             lead: 0,
             wrap,
+            tall: false,
             pieces: HashMap::new(),
         };
         page.set_wrap(wrap);
@@ -139,6 +168,7 @@ impl Page {
 
     pub fn forget(&mut self) {
         self.pieces.clear();
+        self.tall = false;
     }
 
     pub fn forget_line(&mut self, line: usize) {
@@ -182,8 +212,8 @@ impl Page {
             return piece.clone();
         }
         let end = doc.line_end(place.0).min(start + PIECE);
-        let text = doc.text().slice(start..end).to_string();
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let text = doc.text().slice(start..end);
+        let wide: Vec<u16> = text.chunks().flat_map(str::encode_utf16).collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
         let layout = unsafe {
             let layout = self
@@ -194,19 +224,106 @@ impl Page {
             layout
         };
         let height = metrics.lineCount.max(1) as i32 * self.row;
+        let tall = wide.iter().any(|unit| may_be_tall(*unit));
+        let mut over = (0, 0);
+        if tall {
+            let ink = unsafe {
+                let _ = layout.SetMaxHeight(height as f32);
+                layout.GetOverhangMetrics().unwrap_or_default()
+            };
+            over = (ink.top.ceil().max(0.0) as i32, ink.bottom.ceil().max(0.0) as i32);
+            self.tall = true;
+        }
         let piece = Rc::new(Piece {
             layout,
             start: Cell::new(start),
             len: end - start,
             height,
             width: metrics.widthIncludingTrailingWhitespace.ceil() as i32,
-            text,
+            text: (wide.len() > end - start).then(|| text.to_string()),
+            tall,
+            over,
         });
-        if self.pieces.len() > 1000 {
-            self.pieces.clear();
-        }
         self.pieces.insert(place, piece.clone());
         piece
+    }
+
+    // The scrollbar measures the text in lines and in full rows of characters, because the document
+    // knows both at once. The real rows are only known for the pieces in view.
+
+    /// About how many characters fit in a row.
+    fn columns(&self) -> f64 {
+        let fit = f64::from(self.width) / (f64::from(self.row) * 0.36);
+        if self.wrap { fit.max(1.0) } else { PIECE as f64 }
+    }
+
+    /// Where a piece starts and ends in this measure.
+    fn span(&self, doc: &Document, (line, part): Place) -> (f64, f64) {
+        let (start, end) = (doc.line_start(line) + part * PIECE, doc.line_end(line));
+        let is_last = start + PIECE >= end;
+        let measure = |line: usize, at: usize| line as f64 + at as f64 / self.columns();
+        let end = measure(line + usize::from(is_last), end.min(start + PIECE));
+        (measure(line, start), end)
+    }
+
+    fn last(doc: &Document) -> Place {
+        let line = doc.lines() - 1;
+        (line, Self::parts(doc, line) - 1)
+    }
+
+    /// How much text there is above the page and below it.
+    fn hidden(&self, doc: &Document, view: &View, shown: &[Shown]) -> Option<(f64, f64)> {
+        let part = |(place, _, piece): &Shown, pixels: i32| {
+            let (start, end) = self.span(doc, *place);
+            start + (end - start) * f64::from(pixels.clamp(0, piece.height)) / f64::from(piece.height)
+        };
+        let (first, last) = (shown.first()?, shown.last()?);
+        let (_, all) = self.span(doc, Self::last(doc));
+        Some((part(first, view.offset), all - part(last, self.height - last.1)))
+    }
+
+    /// About how much of the text fits in the page, and where the page is, from 0 at the start to
+    /// 1 at the end. None when all of it is in view.
+    pub fn in_view(&self, doc: &Document, view: &View, shown: &[Shown]) -> Option<(f64, f64)> {
+        let (above, below) = self.hidden(doc, view, shown)?;
+        let rows = (doc.len() as f64 / self.columns()).max(doc.lines() as f64);
+        let fit = f64::from(self.height) / f64::from(self.row) / rows;
+        (above + below > 1e-6).then(|| (fit, above / (above + below)))
+    }
+
+    /// Moves the page to a place that `in_view` gives.
+    pub fn go_to(&mut self, doc: &Document, view: &mut View, place: f64) {
+        if place <= 0.0 || place >= 1.0 {
+            (view.top, view.offset) = if place <= 0.0 {
+                ((0, 0), -self.lead)
+            } else {
+                (Self::last(doc), i32::MAX)
+            };
+            return self.settle(doc, view);
+        }
+        // How much is out of view depends on what is in view there, which the first time is a guess.
+        for _ in 0..2 {
+            let shown = self.shown(doc, view);
+            let Some((above, below)) = self.hidden(doc, view, &shown) else {
+                return;
+            };
+            let top = (above + below) * place;
+            let (mut line, mut after) = (0, doc.lines());
+            while after - line > 1 {
+                let middle = line + (after - line) / 2;
+                if self.span(doc, (middle, 0)).0 <= top {
+                    line = middle;
+                } else {
+                    after = middle;
+                }
+            }
+            let chars = (top - self.span(doc, (line, 0)).0) * self.columns();
+            view.top = (line, (chars as usize / PIECE).min(Self::parts(doc, line) - 1));
+            let rows = f64::from(self.piece(doc, view.top).height / self.row);
+            let (start, end) = self.span(doc, view.top);
+            view.offset = ((top - start) / (end - start) * rows).floor() as i32 * self.row;
+        }
+        self.settle(doc, view);
     }
 
     /// The top of the view after the text or the size changed.
@@ -292,8 +409,8 @@ impl Page {
         self.settle(doc, view);
     }
 
-    /// The pieces in view, with their place and top edge.
-    pub fn shown(&mut self, doc: &Document, view: &View) -> Vec<(Place, i32, Rc<Piece>)> {
+    /// The pieces in view.
+    pub fn shown(&mut self, doc: &Document, view: &View) -> Vec<Shown> {
         let mut y = -view.offset;
         let mut place = Some(view.top);
         let mut shown = Vec::new();
@@ -303,7 +420,20 @@ impl Page {
             y += piece.height;
             place = Self::after(doc, here);
         }
+        self.forget_far(&shown);
         shown
+    }
+
+    /// A layout takes many times the memory of its text, so only the ones near the view stay.
+    fn forget_far(&mut self, shown: &[Shown]) {
+        let size = |piece: &Rc<Piece>| piece.len + 50;
+        let all: usize = self.pieces.values().map(size).sum();
+        let near: usize = shown.iter().map(|(.., piece)| size(piece)).sum();
+        if let (Some(first), Some(last)) = (shown.first(), shown.last())
+            && all > near * 3 + 10_000
+        {
+            self.pieces.retain(|place, _| (first.0..=last.0).contains(place));
+        }
     }
 
     /// The caret inside its piece.
@@ -319,10 +449,15 @@ impl Page {
 
     /// The top left corner of the caret, when its piece is in view.
     pub fn caret(&mut self, doc: &Document, view: &View) -> Option<(i32, i32)> {
+        let shown = self.shown(doc, view);
+        self.caret_among(&shown, doc, view)
+    }
+
+    pub fn caret_among(&self, shown: &[Shown], doc: &Document, view: &View) -> Option<(i32, i32)> {
         let at = doc.selection().head;
         let place = Self::place(doc, at);
-        let (_, top, piece) = self.shown(doc, view).into_iter().find(|(here, ..)| *here == place)?;
-        let (x, y) = self.caret_in(&piece, at, view.row_end);
+        let (_, top, piece) = shown.iter().find(|(here, ..)| *here == place)?;
+        let (x, y) = self.caret_in(piece, at, view.row_end);
         Some((x.round() as i32 - view.left, top + y))
     }
 
@@ -365,7 +500,9 @@ impl Page {
     pub fn position(&mut self, doc: &Document, view: &View, x: f32, y: i32) -> (usize, bool) {
         let shown = self.shown(doc, view);
         let inside = shown.iter().find(|(_, top, piece)| y < top + piece.height);
-        let (_, top, piece) = inside.or(shown.last()).expect("there is always a line");
+        let Some((_, top, piece)) = inside.or(shown.last()) else {
+            return (doc.selection().head, view.row_end);
+        };
         self.position_in(piece, x + view.left as f32, (y - top).clamp(0, piece.height - 1))
     }
 

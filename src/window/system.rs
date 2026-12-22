@@ -1,12 +1,21 @@
 //! Small pieces of Windows: dialogs, clipboard, theme and menus.
 
 use super::app::Command;
-use std::path::{Path, PathBuf};
+use notepad_rs::load::has_memory_for;
+use ropey::Rope;
+use std::{
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 use windows::{
     Win32::{
         Foundation::*,
+        Globalization::*,
         Graphics::{Dwm::*, Gdi::ClientToScreen},
-        System::{Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::CF_UNICODETEXT, Registry::*},
+        Security::*,
+        System::{
+            Com::*, DataExchange::*, LibraryLoader::*, Memory::*, Ole::CF_UNICODETEXT, Registry::*, Threading::*,
+        },
         UI::{
             Shell::{Common::COMDLG_FILTERSPEC, *},
             WindowsAndMessaging::*,
@@ -34,6 +43,27 @@ pub fn is_dark() -> bool {
         );
     }
     light == 0
+}
+
+/// Whether Windows gave this program more rights than the others of the user have.
+pub fn is_elevated() -> bool {
+    let mut kind = TokenElevationTypeDefault;
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_ok() {
+            let size = size_of_val(&kind) as u32;
+            let place = Some((&raw mut kind).cast());
+            let _ = GetTokenInformation(token, TokenElevationType, place, size, &mut 0);
+            let _ = CloseHandle(token);
+        }
+    }
+    kind == TokenElevationTypeFull
+}
+
+/// As Windows compares names, where capital letters are the same as small ones.
+pub fn is_same_path(one: &Path, other: &Path) -> bool {
+    let wide = |path: &Path| path.as_os_str().encode_wide().collect::<Vec<u16>>();
+    unsafe { CompareStringOrdinal(&wide(one), &wide(other), true) == CSTR_EQUAL }
 }
 
 /// The border, the shadow and the menus of the window follow the theme.
@@ -135,11 +165,11 @@ struct Clipboard;
 impl Clipboard {
     fn open(window: HWND) -> Option<Self> {
         // Another program may have it for a moment.
-        for _ in 0..10 {
+        for _ in 0..25 {
             if unsafe { OpenClipboard(Some(window)) }.is_ok() {
                 return Some(Self);
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         None
     }
@@ -154,39 +184,76 @@ impl Drop for Clipboard {
 }
 
 /// False when the text did not get there, so that cutting does not delete it.
-pub fn copy(window: HWND, text: &str) -> bool {
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+pub fn copy(window: HWND, text: &Rope) -> bool {
     let Some(_open) = Clipboard::open(window) else {
         return false;
     };
     unsafe {
-        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) else {
+        // The text goes straight to its place, as it may be a very long one.
+        let units = text.len_utf16_cu();
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, (units + 1) * 2) else {
             return false;
         };
-        let place = GlobalLock(memory);
-        if place.is_null() {
-            return false;
+        let mut place = GlobalLock(memory).cast::<u16>();
+        if !place.is_null() {
+            for unit in text.chunks().flat_map(str::encode_utf16).chain([0]) {
+                place.write(unit);
+                place = place.add(1);
+            }
+            let _ = GlobalUnlock(memory);
+            if EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok() {
+                return true;
+            }
         }
-        std::ptr::copy_nonoverlapping(text.as_ptr(), place.cast(), text.len());
-        let _ = GlobalUnlock(memory);
-        EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok()
+        // The clipboard did not take it.
+        let _ = GlobalFree(Some(memory));
+        false
     }
 }
 
-pub fn paste(window: HWND) -> Option<String> {
-    let _open = Clipboard::open(window)?;
+/// Gives the text of the clipboard in parts. False when there is no memory for it.
+pub fn paste(window: HWND, mut take: impl FnMut(&str)) -> bool {
+    let Some(open) = Clipboard::open(window) else {
+        return true;
+    };
     unsafe {
-        let memory = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0.into()).ok()?.0);
+        let Ok(data) = GetClipboardData(CF_UNICODETEXT.0.into()) else {
+            return true;
+        };
+        let memory = HGLOBAL(data.0);
+        let size = GlobalSize(memory);
+        if !has_memory_for(size as u64 * 2) {
+            return false;
+        }
         let place = GlobalLock(memory).cast::<u16>();
         if place.is_null() {
-            return None;
+            return true;
         }
-        let text = std::slice::from_raw_parts(place, GlobalSize(memory) / 2);
-        let end = text.iter().position(|unit| *unit == 0).unwrap_or(text.len());
-        let text = String::from_utf16_lossy(&text[..end]);
+        let units = std::slice::from_raw_parts(place, size / 2);
+        let end = if GetClipboardOwner().is_ok_and(|owner| owner == window) {
+            // Files that are not text have zeros in the middle, and cutting must not lose the rest.
+            units.iter().rposition(|unit| *unit != 0).map_or(0, |last| last + 1)
+        } else {
+            units.iter().position(|unit| *unit == 0).unwrap_or(units.len())
+        };
+        let mut part = String::new();
+        for c in char::decode_utf16(units[..end].iter().copied()) {
+            part.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            if part.len() > 64 * 1024 {
+                take(&part);
+                part.clear();
+            }
+        }
+        take(&part);
         let _ = GlobalUnlock(memory);
-        Some(text)
+        // Windows made a copy of the text in this program, and only lets it go when the clipboard
+        // is opened again.
+        if size > 64 * 1024 {
+            drop(open);
+            Clipboard::open(window);
+        }
     }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

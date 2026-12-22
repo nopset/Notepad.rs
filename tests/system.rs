@@ -85,27 +85,6 @@ fn shortcuts_of_the_panel() {
     assert_eq!(folder.kept(), ["q 2 3 q"]);
 }
 
-/// The field for the name in a dialog of Windows.
-fn name_field(dialog: HWND) -> Option<HWND> {
-    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
-        let mut class = [0; 32];
-        unsafe {
-            let length = GetClassNameW(window, &mut class) as usize;
-            let id = GetDlgCtrlID(window);
-            if String::from_utf16_lossy(&class[..length]) == "Edit" && [1001, 1148].contains(&id) {
-                *(found.0 as *mut Option<HWND>) = Some(window);
-                return BOOL(0);
-            }
-        }
-        BOOL(1)
-    }
-    let mut found = None;
-    unsafe {
-        let _ = EnumChildWindows(Some(dialog), Some(each), LPARAM(&raw mut found as isize));
-    }
-    found
-}
-
 #[test]
 fn opens_and_saves_with_the_dialogs() {
     let folder = Folder::new("dialogs");

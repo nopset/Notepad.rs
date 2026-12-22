@@ -1,19 +1,20 @@
-//! Drawing. Direct2D draws by software into a bitmap in memory, and only the parts that changed
-//! are drawn and copied to the window. No graphics card is used, so nothing waits for one.
+//! Drawing, by the processor alone. DirectWrite draws the text and this file the shapes, in a
+//! bitmap that has a strip of the window. Each strip goes to the window when it is ready, so there
+//! is no copy of the whole window in memory, and nothing waits for a graphics card.
 
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    slice,
+};
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Dxgi::Common::*,
-            Gdi::*,
-        },
+        Graphics::{DirectWrite::*, Gdi::*},
+        UI::WindowsAndMessaging::*,
     },
     core::*,
 };
-use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Theme {
     pub paper: u32,
@@ -45,214 +46,305 @@ pub const DARK: Theme = Theme {
     selection: 0x7A3517,
 };
 
-/// The bitmap that has a copy of the whole window.
-struct Bitmap {
+/// Rows of pixels in a strip.
+const ROWS: i32 = 96;
+
+thread_local! {
+    /// One for all windows, as wide as the widest that was drawn.
+    static STRIP: RefCell<Option<Strip>> = const { RefCell::new(None) };
+}
+
+struct Strip {
+    write: IDWriteFactory,
+    text: ComObject<Text>,
     dc: HDC,
-    handle: HBITMAP,
-    before: HGDIOBJ,
+    pixels: *mut u32,
     width: i32,
-    height: i32,
 }
 
-impl Drop for Bitmap {
-    fn drop(&mut self) {
+impl Strip {
+    fn new(write: &IDWriteFactory, width: i32) -> Result<Self> {
         unsafe {
-            SelectObject(self.dc, self.before);
-            let _ = DeleteObject(self.handle.into());
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
-pub struct Surface {
-    window: HWND,
-    /// Nothing is drawn before they are here.
-    pub tools: Option<Tools>,
-    bitmap: Option<Bitmap>,
-}
-
-/// What Direct2D draws with. It takes long to load, for a program that starts this fast.
-pub struct Tools {
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    round: ID2D1StrokeStyle,
-}
-
-// SAFETY: these objects belong to no thread. They only cannot be used by two at the same time, and
-// there is one Tools, which is given from one thread to the other.
-unsafe impl Send for Tools {}
-
-impl Tools {
-    pub fn new() -> Result<Self> {
-        unsafe {
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                // Sizes are in pixels everywhere: the scale of the monitor is applied before.
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            })?;
-            let brush = target.CreateSolidColorBrush(&color(0), None)?;
-            let round = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                ..Default::default()
-            };
-            let round = factory.CreateStrokeStyle(&round, None)?;
-            Ok(Self { target, brush, round })
-        }
-    }
-}
-
-impl Surface {
-    pub fn new(window: HWND, tools: Option<Tools>) -> Self {
-        Self {
-            window,
-            tools,
-            bitmap: None,
-        }
-    }
-
-    /// True when everything must be drawn again.
-    pub fn resize(&mut self, width: i32, height: i32) -> bool {
-        if self
-            .bitmap
-            .as_ref()
-            .is_some_and(|b| (b.width, b.height) == (width, height))
-        {
-            return false;
-        }
-        self.bitmap = None;
-        if width <= 0 || height <= 0 {
-            return false;
-        }
-        unsafe {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let dc = CreateCompatibleDC(None);
-            let mut bits = std::ptr::null_mut();
-            match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(handle) => {
-                    let before = SelectObject(dc, handle.into());
-                    self.bitmap = Some(Bitmap {
-                        dc,
-                        handle,
-                        before,
-                        width,
-                        height,
-                    });
-                }
-                Err(_) => {
-                    let _ = DeleteDC(dc);
-                }
+            let target = write
+                .GetGdiInterop()?
+                .CreateBitmapRenderTarget(None, width as u32, ROWS as u32)?;
+            // Sizes are in pixels everywhere: the scale of the monitor is applied before.
+            target.SetPixelsPerDip(1.0)?;
+            let params = smoothing(write, &target)?;
+            let dc = target.GetMemoryDC();
+            let mut bitmap = DIBSECTION::default();
+            let size = size_of::<DIBSECTION>() as i32;
+            let found = GetObjectW(GetCurrentObject(dc, OBJ_BITMAP), size, Some((&raw mut bitmap).cast()));
+            if found != size || bitmap.dsBm.bmBitsPixel != 32 || bitmap.dsBm.bmWidthBytes != width * 4 {
+                return Err(E_UNEXPECTED.into());
             }
-        }
-        true
-    }
-
-    /// Gives the memory back while the window is minimized.
-    pub fn release(&mut self) {
-        self.bitmap = None;
-    }
-
-    /// Draws one part of the window and copies it there.
-    pub fn draw(&self, part: RECT, draw: impl FnOnce(&Canvas)) {
-        let (Some(bitmap), Some(Tools { target, brush, round })) = (&self.bitmap, &self.tools) else {
-            return;
-        };
-        unsafe {
-            if target.BindDC(bitmap.dc, &part).is_err() {
-                return;
-            }
-            target.BeginDraw();
-            target.SetTransform(&Matrix3x2::translation(-part.left as f32, -part.top as f32));
-            draw(&Canvas { target, brush, round });
-            let _ = target.EndDraw(None, None);
-        }
-        self.copy(part);
-    }
-
-    fn copy(&self, part: RECT) {
-        let Some(bitmap) = &self.bitmap else { return };
-        unsafe {
-            let dc = GetDC(Some(self.window));
-            let (width, height) = (part.right - part.left, part.bottom - part.top);
-            let _ = BitBlt(
+            Ok(Self {
+                write: write.clone(),
+                text: ComObject::new(Text {
+                    target,
+                    params,
+                    colors: write.cast().ok(),
+                    ink: Cell::new(0),
+                    size: Cell::new((0.0, 0.0)),
+                    tall: Cell::new(false),
+                }),
                 dc,
-                part.left,
-                part.top,
+                pixels: bitmap.dsBm.bmBits.cast(),
                 width,
-                height,
-                Some(bitmap.dc),
-                part.left,
-                part.top,
-                SRCCOPY,
-            );
-            ReleaseDC(Some(self.window), dc);
-        }
-    }
-
-    /// Moves what is already drawn in `area` up by `by` pixels, or down when it is negative.
-    pub fn shift(&self, area: RECT, by: i32) {
-        let Some(bitmap) = &self.bitmap else { return };
-        let kept = area.bottom - area.top - by.abs();
-        let (from, to) = if by > 0 {
-            (area.top + by, area.top)
-        } else {
-            (area.top, area.top - by)
-        };
-        unsafe {
-            let width = area.right - area.left;
-            let _ = BitBlt(
-                bitmap.dc,
-                area.left,
-                to,
-                width,
-                kept,
-                Some(bitmap.dc),
-                area.left,
-                from,
-                SRCCOPY,
-            );
-        }
-        self.copy(RECT {
-            top: to,
-            bottom: to + kept,
-            ..area
-        });
-    }
-
-    /// Copies the window as it is, for whoever asks Windows for a picture of it.
-    pub fn print(&self, dc: HDC) {
-        if let Some(b) = &self.bitmap {
-            unsafe {
-                let _ = BitBlt(dc, 0, 0, b.width, b.height, Some(b.dc), 0, 0, SRCCOPY);
-            }
+            })
         }
     }
 }
 
-fn color(rgb: u32) -> D2D1_COLOR_F {
-    let part = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
-    D2D1_COLOR_F {
-        r: part(16),
-        g: part(8),
-        b: part(0),
-        a: 1.0,
+/// The rectangles that `BeginPaint` gave to draw, instead of the one around all of them. Other
+/// programs may mark more at any time, so asking the window before would miss some.
+pub fn marked(dc: HDC, around: RECT) -> Vec<RECT> {
+    let mut parts = Vec::new();
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let mut first = RECT::default();
+        // It comes in places of the screen.
+        if GetRandomRgn(dc, region, SYSRGN as i32) == 1
+            && GetRgnBox(region, &mut first) != RGN_ERROR
+            && first.right - first.left == around.right - around.left
+            && first.bottom - first.top == around.bottom - around.top
+        {
+            OffsetRgn(region, around.left - first.left, around.top - first.top);
+            let size = GetRegionData(region, 0, None);
+            let mut data = vec![0u64; (size as usize).div_ceil(8)];
+            if size > 0 && GetRegionData(region, size, Some(data.as_mut_ptr().cast())) == size {
+                let header = &*data.as_ptr().cast::<RGNDATAHEADER>();
+                let first = data.as_ptr().cast::<u8>().add(header.dwSize as usize).cast::<RECT>();
+                parts.extend_from_slice(slice::from_raw_parts(first, header.nCount as usize));
+            }
+        }
+        let _ = DeleteObject(region.into());
+    }
+    if parts.is_empty() {
+        parts.push(around);
+    }
+    parts
+}
+
+/// How letters are drawn, as the user chose in Windows: with the colors of each pixel, in shades of
+/// one color, or without smooth edges.
+fn smoothing(write: &IDWriteFactory, target: &IDWriteBitmapRenderTarget) -> Result<IDWriteRenderingParams> {
+    let ask = |what: SYSTEM_PARAMETERS_INFO_ACTION, otherwise: u32| {
+        let mut value = otherwise;
+        let _ = unsafe { SystemParametersInfoW(what, 0, Some((&raw mut value).cast()), Default::default()) };
+        value
+    };
+    let smooth = ask(SPI_GETFONTSMOOTHING, 1) != 0;
+    unsafe {
+        let params = write.CreateRenderingParams()?;
+        if smooth && ask(SPI_GETFONTSMOOTHINGTYPE, FE_FONTSMOOTHINGCLEARTYPE) == FE_FONTSMOOTHINGCLEARTYPE {
+            return Ok(params);
+        }
+        if let Ok(target) = target.cast::<IDWriteBitmapRenderTarget1>() {
+            target.SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)?;
+        }
+        if smooth {
+            return Ok(params);
+        }
+        let (gamma, contrast) = (params.GetGamma(), params.GetEnhancedContrast());
+        write.CreateCustomRenderingParams(
+            gamma,
+            contrast,
+            0.0,
+            DWRITE_PIXEL_GEOMETRY_FLAT,
+            DWRITE_RENDERING_MODE_ALIASED,
+        )
+    }
+}
+
+/// Draws a part of a window. `draw` runs once for each strip, always with the places of the window.
+pub fn draw(write: &IDWriteFactory, dc: HDC, part: RECT, draw: impl Fn(&Canvas)) {
+    let width = part.right - part.left;
+    if width <= 0 || part.top >= part.bottom {
+        return;
+    }
+    STRIP.with_borrow_mut(|strip| {
+        if strip.as_ref().is_none_or(|strip| strip.width < width) {
+            *strip = Strip::new(write, width).ok();
+        }
+        let Some(strip) = strip else { return };
+        let mut top = part.top;
+        while top < part.bottom {
+            let bottom = (top + ROWS).min(part.bottom);
+            let area = RECT { top, bottom, ..part };
+            strip.text.size.set((width as f32, (bottom - top) as f32));
+            draw(&Canvas { strip, area });
+            unsafe {
+                let _ = BitBlt(dc, part.left, top, width, bottom - top, Some(strip.dc), 0, 0, SRCCOPY);
+                // The next strip is drawn without GDI, which may still have this one to copy.
+                let _ = GdiFlush();
+            }
+            top = bottom;
+        }
+    });
+}
+
+/// Gives the memory back until something is drawn again. DirectWrite also has to go before the
+/// program ends, while its library is still loaded.
+pub fn release() {
+    STRIP.take();
+}
+
+/// Receives the text of a layout, in runs of one font each.
+#[implement(IDWriteTextRenderer)]
+struct Text {
+    target: IDWriteBitmapRenderTarget,
+    params: IDWriteRenderingParams,
+    /// Draws emoji in color, from Windows 8.1 on.
+    colors: Option<IDWriteFactory2>,
+    ink: Cell<u32>,
+    /// Of what is in the strip now.
+    size: Cell<(f32, f32)>,
+    /// The ink of the text may go far from its row.
+    tall: Cell<bool>,
+}
+
+impl Text {
+    fn run(&self, x: f32, y: f32, mode: DWRITE_MEASURING_MODE, run: &DWRITE_GLYPH_RUN, rgb: u32) -> Result<()> {
+        let ink = COLORREF((rgb & 0xFF) << 16 | rgb & 0xFF00 | rgb >> 16);
+        unsafe { self.target.DrawGlyphRun(x, y, mode, run, &self.params, ink, None) }
+    }
+
+    /// The part of a run that is in view, and where it starts. A line that is not wrapped goes far
+    /// past the side of the window.
+    fn in_view(&self, x: f32, run: &DWRITE_GLYPH_RUN) -> (f32, DWRITE_GLYPH_RUN) {
+        // SAFETY: the copy does not own the font, and is gone before the run is.
+        let mut part = unsafe { std::ptr::read(run) };
+        if run.glyphCount > 256 && run.bidiLevel.is_multiple_of(2) && !run.glyphAdvances.is_null() {
+            let advances = unsafe { slice::from_raw_parts(run.glyphAdvances, run.glyphCount as usize) };
+            // A sign may be drawn past its own place.
+            let past = run.fontEmSize * 2.0;
+            let (mut start, mut first) = (x, 0);
+            while first < advances.len() && start + advances[first] < -past {
+                start += advances[first];
+                first += 1;
+            }
+            let (mut end, mut last) = (start, first);
+            while last < advances.len() && end < self.size.get().0 + past {
+                end += advances[last];
+                last += 1;
+            }
+            unsafe {
+                part.glyphIndices = part.glyphIndices.add(first);
+                part.glyphAdvances = part.glyphAdvances.add(first);
+                if !part.glyphOffsets.is_null() {
+                    part.glyphOffsets = part.glyphOffsets.add(first);
+                }
+            }
+            part.glyphCount = (last - first) as u32;
+            return (start, part);
+        }
+        (x, part)
+    }
+}
+
+impl IDWritePixelSnapping_Impl for Text_Impl {
+    fn IsPixelSnappingDisabled(&self, _: *const c_void) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn GetCurrentTransform(&self, _: *const c_void, transform: *mut DWRITE_MATRIX) -> Result<()> {
+        unsafe {
+            *transform = DWRITE_MATRIX {
+                m11: 1.0,
+                m22: 1.0,
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn GetPixelsPerDip(&self, _: *const c_void) -> Result<f32> {
+        Ok(1.0)
+    }
+}
+
+impl IDWriteTextRenderer_Impl for Text_Impl {
+    fn DrawGlyphRun(
+        &self,
+        _: *const c_void,
+        x: f32,
+        y: f32,
+        mode: DWRITE_MEASURING_MODE,
+        run: *const DWRITE_GLYPH_RUN,
+        _: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        // SAFETY: DirectWrite gives a run that stays until this returns.
+        let run = unsafe { &*run };
+        let near = run.fontEmSize * 2.0;
+        if !self.tall.get() && (y < -near || y > self.size.get().1 + near) {
+            return Ok(()); // a row of a long line that is in another strip
+        }
+        let (x, run) = self.in_view(x, run);
+        let face = run
+            .fontFace
+            .as_ref()
+            .and_then(|face| face.cast::<IDWriteFontFace2>().ok());
+        if let (Some(colors), Some(true)) = (&self.colors, face.map(|face| unsafe { face.IsColorFont() }.as_bool()))
+            && let Ok(layers) = unsafe { colors.TranslateColorGlyphRun(x, y, &run, None, mode, None, 0) }
+        {
+            // Each color of the signs is a run of its own.
+            while unsafe { layers.MoveNext()? }.as_bool() {
+                let layer = unsafe { &*layers.GetCurrentRun()? };
+                let part = |value: f32| (value * 255.0).round() as u32;
+                let DWRITE_COLOR_F { r, g, b, .. } = layer.runColor;
+                let rgb = if layer.paletteIndex == 0xFFFF {
+                    self.ink.get()
+                } else {
+                    part(r) << 16 | part(g) << 8 | part(b)
+                };
+                self.run(layer.baselineOriginX, layer.baselineOriginY, mode, &layer.glyphRun, rgb)?;
+            }
+            return Ok(());
+        }
+        self.run(x, y, mode, &run, self.ink.get())
+    }
+
+    fn DrawUnderline(
+        &self,
+        _: *const c_void,
+        _: f32,
+        _: f32,
+        _: *const DWRITE_UNDERLINE,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn DrawStrikethrough(
+        &self,
+        _: *const c_void,
+        _: f32,
+        _: f32,
+        _: *const DWRITE_STRIKETHROUGH,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// The three dots at the end of a name that does not fit.
+    fn DrawInlineObject(
+        &self,
+        _: *const c_void,
+        x: f32,
+        y: f32,
+        object: Ref<IDWriteInlineObject>,
+        sideways: BOOL,
+        to_the_left: BOOL,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        let ours: IDWriteTextRenderer = self.to_interface();
+        unsafe {
+            object
+                .ok()?
+                .Draw(None, &ours, x, y, sideways.as_bool(), to_the_left.as_bool(), None)
+        }
     }
 }
 
@@ -265,101 +357,134 @@ pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 
-fn float(r: RECT) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: r.left as f32,
-        top: r.top as f32,
-        right: r.right as f32,
-        bottom: r.bottom as f32,
-    }
+fn mix(below: u32, above: u32, cover: f32) -> u32 {
+    let part = |shift: u32| {
+        let (below, above) = ((below >> shift & 0xFF) as f32, (above >> shift & 0xFF) as f32);
+        ((below + (above - below) * cover).round() as u32) << shift
+    };
+    part(16) | part(8) | part(0)
 }
 
+/// The strip that is being drawn, with the places of the window.
 pub struct Canvas<'a> {
-    target: &'a ID2D1DCRenderTarget,
-    brush: &'a ID2D1SolidColorBrush,
-    round: &'a ID2D1StrokeStyle,
+    strip: &'a Strip,
+    pub area: RECT,
 }
 
 impl Canvas<'_> {
-    pub fn fill(&self, area: RECT, rgb: u32) {
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            self.target.FillRectangle(&float(area), self.brush);
+    pub fn shows(&self, area: RECT) -> bool {
+        let ours = self.area;
+        area.left < ours.right && area.right > ours.left && area.top < ours.bottom && area.bottom > ours.top
+    }
+
+    /// The pixels of `area` that are in the strip, row by row, each with the place of its first one.
+    fn rows(&self, area: RECT, mut paint: impl FnMut(i32, i32, &mut [u32])) {
+        let ours = self.area;
+        let (left, right) = (area.left.max(ours.left), area.right.min(ours.right));
+        if left >= right {
+            return;
         }
+        for y in area.top.max(ours.top)..area.bottom.min(ours.bottom) {
+            let first = (y - ours.top) * self.strip.width + left - ours.left;
+            // SAFETY: the strip has the size of `ours` or more, and nothing else uses it now.
+            let row = unsafe {
+                let first = self.strip.pixels.add(first as usize);
+                slice::from_raw_parts_mut(first, (right - left) as usize)
+            };
+            paint(left, y, row);
+        }
+    }
+
+    pub fn fill(&self, area: RECT, rgb: u32) {
+        self.rows(area, |_, _, row| row.fill(rgb));
+    }
+
+    /// Colors each pixel by how much of it is inside a shape. `distance` is how far a point is
+    /// from the edge, and is negative inside.
+    fn shape(&self, around: RECT, rgb: u32, distance: impl Fn(f32, f32) -> f32) {
+        self.rows(around, |left, y, row| {
+            for (x, pixel) in (left..).zip(row) {
+                let cover = 0.5 - distance(x as f32 + 0.5, y as f32 + 0.5);
+                if cover >= 1.0 {
+                    *pixel = rgb;
+                } else if cover > 0.0 {
+                    *pixel = mix(*pixel, rgb, cover);
+                }
+            }
+        });
     }
 
     pub fn fill_round(&self, area: RECT, radius: f32, rgb: u32) {
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            let shape = D2D1_ROUNDED_RECT {
-                rect: float(area),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.target.FillRoundedRectangle(&shape, self.brush);
-        }
+        self.shape(area, rgb, round_box(area, radius));
     }
 
     pub fn outline(&self, area: RECT, radius: f32, width: f32, rgb: u32) {
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            let shape = D2D1_ROUNDED_RECT {
-                rect: float(area),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.target.DrawRoundedRectangle(&shape, self.brush, width, None);
-        }
+        let edge = round_box(area, radius);
+        let past = width.ceil() as i32;
+        let around = rect(area.left - past, area.top - past, area.right + past, area.bottom + past);
+        self.shape(around, rgb, |x, y| edge(x, y).abs() - width / 2.0);
     }
 
     pub fn dot(&self, x: f32, y: f32, radius: f32, rgb: u32) {
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            let shape = D2D1_ELLIPSE {
-                point: Vector2 { X: x, Y: y },
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.target.FillEllipse(&shape, self.brush);
-        }
+        self.line((x, y), (x, y), radius * 2.0, rgb);
     }
 
+    /// A line with round ends.
     pub fn line(&self, from: (f32, f32), to: (f32, f32), width: f32, rgb: u32) {
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            let point = |(x, y)| Vector2 { X: x, Y: y };
-            self.target
-                .DrawLine(point(from), point(to), self.brush, width, self.round);
-        }
+        let past = width / 2.0 + 1.0;
+        let around = rect(
+            (from.0.min(to.0) - past).floor() as i32,
+            (from.1.min(to.1) - past).floor() as i32,
+            (from.0.max(to.0) + past).ceil() as i32,
+            (from.1.max(to.1) + past).ceil() as i32,
+        );
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).max(f32::MIN_POSITIVE);
+        self.shape(around, rgb, |x, y| {
+            let (x, y) = (x - from.0, y - from.1);
+            // The nearest point of the line.
+            let along = ((x * dx + y * dy) / length).clamp(0.0, 1.0);
+            (x - dx * along).hypot(y - dy * along) - width / 2.0
+        });
     }
 
-    pub fn layout(&self, x: i32, y: i32, layout: &IDWriteTextLayout, rgb: u32) {
+    pub fn layout(&self, x: i32, y: i32, layout: &IDWriteTextLayout, rgb: u32, tall: bool) {
+        self.strip.text.ink.set(rgb);
+        self.strip.text.tall.set(tall);
+        let text: IDWriteTextRenderer = self.strip.text.to_interface();
+        let (x, y) = ((x - self.area.left) as f32, (y - self.area.top) as f32);
         unsafe {
-            self.brush.SetColor(&color(rgb));
-            let at = Vector2 {
-                X: x as f32,
-                Y: y as f32,
-            };
-            self.target
-                .DrawTextLayout(at, layout, self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            let _ = layout.Draw(None, &text, x, y);
         }
     }
 
     /// One row of text inside `area`, as its format says.
     pub fn text(&self, area: RECT, text: &str, format: &IDWriteTextFormat, rgb: u32) {
-        let text: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            self.brush.SetColor(&color(rgb));
-            let options = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-            self.target.DrawText(
-                &text,
-                format,
-                &float(area),
-                self.brush,
-                options,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        if !self.shows(area) {
+            return;
         }
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let (width, height) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
+        if let Ok(layout) = unsafe { self.strip.write.CreateTextLayout(&text, format, width, height) } {
+            self.layout(area.left, area.top, &layout, rgb, false);
+        }
+    }
+}
+
+/// How far a point is from the edge of a box with round corners.
+fn round_box(area: RECT, radius: f32) -> impl Fn(f32, f32) -> f32 {
+    let half = (
+        (area.right - area.left) as f32 / 2.0,
+        (area.bottom - area.top) as f32 / 2.0,
+    );
+    let middle = (area.left as f32 + half.0, area.top as f32 + half.1);
+    let radius = radius.min(half.0).min(half.1);
+    move |x, y| {
+        let (x, y) = (
+            (x - middle.0).abs() - half.0 + radius,
+            (y - middle.1).abs() - half.1 + radius,
+        );
+        x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius
     }
 }
 

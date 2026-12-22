@@ -67,7 +67,9 @@ fn slice(text: &str, from: usize, to: usize) -> String {
 fn edits_are_the_same_as_in_a_simple_model() {
     for seed in 1..=100 {
         let mut random = Random(seed * 7919);
-        let start = text(&mut random, 40);
+        // Some are longer than what the rope keeps together, with long pieces that go in and out.
+        let (size, piece) = if seed % 20 == 0 { (3000, 900) } else { (40, 5) };
+        let start = text(&mut random, size);
         let mut doc = Document::new(format::decode(start.as_bytes()));
         // Every state that undo must be able to come back to.
         let mut now = doc.text().to_string();
@@ -77,7 +79,7 @@ fn edits_are_the_same_as_in_a_simple_model() {
             let selection = doc.selection();
             match random.below(12) {
                 0..=3 => {
-                    let new = text(&mut random, 5);
+                    let new = text(&mut random, piece);
                     let kind = [Kind::Typing, Kind::Other][random.below(2)];
                     let range = selection.range();
                     doc.insert(&new, kind);
@@ -130,7 +132,8 @@ fn edits_are_the_same_as_in_a_simple_model() {
                     doc.select(Selection { anchor, head });
                 }
             }
-            assert_eq!(doc.text().to_string(), now, "seed {seed}, step {step}");
+            assert!(doc.text() == now.as_str(), "seed {seed}, step {step}");
+            doc.text().assert_integrity();
             let end = doc.len();
             assert!(doc.selection().range().end <= end);
             // Every movement goes the right way, stays inside and, at last, gets to the end.
@@ -140,8 +143,8 @@ fn edits_are_the_same_as_in_a_simple_model() {
             assert!(doc.next_word(at) > at || at == end);
             assert!(doc.previous_word(at) < at || at == 0);
             assert!(doc.next(at).max(doc.next_word(at)).max(doc.word_at(at).end) <= end);
-            for line in 0..doc.lines() {
-                let ended = slice(&now, doc.line_start(line), doc.line_end(line));
+            for line in (0..doc.lines()).step_by(1 + doc.lines() / 40) {
+                let ended = doc.text().slice(doc.line_start(line)..doc.line_end(line)).to_string();
                 assert!(!ended.contains(['\r', '\n']), "seed {seed}, step {step}: {ended:?}");
             }
         }
@@ -168,10 +171,10 @@ fn any_bytes_are_saved_as_they_were() {
             }
         }
         let doc = Document::new(format::decode(&bytes));
-        let again = doc
-            .encode(doc.encoding)
-            .unwrap_or_else(|_| panic!("{n}: {bytes:x?} is refused"));
+        let mut again = Vec::new();
+        format::write(doc.text(), doc.encoding, &mut again).unwrap_or_else(|_| panic!("{n}: {bytes:x?} is refused"));
         assert_eq!(again, bytes, "{n}: {:?}", doc.encoding);
+        assert_eq!(format::size(doc.text(), doc.encoding), Ok(bytes.len() as u64));
     }
 }
 

@@ -90,7 +90,7 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "windows",
- "windows-numerics",
+ "windows-core",
  "winresource",
 ]
 
