@@ -1,0 +1,17 @@
+[package]
+name = "notepad-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A simple, fast notepad for Windows"
+publish = false
+
+[dependencies]
+encoding_rs = "0.8"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
