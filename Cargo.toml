@@ -10,6 +10,7 @@ name = "notepad_rs"
 
 [dependencies]
 encoding_rs = "0.8"
+memchr = "2"
 # The engine of the regex crate, without the parts that need the whole text in one piece.
 regex-automata = "0.4"
 regex-syntax = "0.8"
@@ -47,6 +48,9 @@ windows = { version = "0.62", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Shell"] }
 
 [build-dependencies]
 winresource = "0.1"

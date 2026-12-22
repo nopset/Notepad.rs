@@ -2,7 +2,10 @@
 //!
 //! Files are written by one thread of its own, so typing never waits for the disk.
 
-use crate::format::{Encoding, LineEnding};
+use crate::{
+    format::{Encoding, LineEnding},
+    load::load_kept,
+};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +17,8 @@ use std::{
 };
 
 const FILE: &str = "session.json";
+/// Larger ones only come from a damaged list.
+const LAST_ID: u64 = u64::MAX / 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,10 +65,43 @@ impl Store {
 
     pub fn load(&self) -> Session {
         match fs::read(self.folder.join(FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| self.recover()),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(session) => self.complete(session),
+                Err(_) => self.recover(),
+            },
             // Text without a list of tabs is still someone's text.
             Err(_) => self.recover(),
         }
+    }
+
+    /// A text that the list does not name was kept just before the program was stopped, or the list
+    /// is damaged. It gets a tab, as the next save would delete it.
+    fn complete(&self, mut session: Session) -> Session {
+        let mut texts = HashSet::new();
+        let mut names = HashSet::new();
+        let mut last = self.kept().map(|(id, _)| id).max().unwrap_or(0);
+        let mut only_once = |tab: &Tab| !tab.unsaved || (tab.id <= LAST_ID && texts.insert(tab.id));
+        session.tabs.retain(&mut only_once);
+        session.closed.retain(&mut only_once);
+        let all = || session.tabs.iter().chain(&session.closed);
+        last = all().map(|tab| tab.id).filter(|id| *id <= LAST_ID).fold(last, u64::max);
+        names.extend(&texts);
+        for tab in session
+            .tabs
+            .iter_mut()
+            .chain(&mut session.closed)
+            .filter(|tab| !tab.unsaved)
+        {
+            if tab.id > LAST_ID || !names.insert(tab.id) || self.text_path(tab.id).exists() {
+                last += 1;
+                tab.id = last;
+                names.insert(last);
+            }
+        }
+        let mut lost: Vec<u64> = self.kept().map(|(id, _)| id).filter(|id| !texts.contains(id)).collect();
+        lost.sort_unstable();
+        session.tabs.extend(lost.into_iter().map(recovered));
+        session
     }
 
     /// Without a readable list of tabs, every kept text becomes one.
@@ -71,14 +109,8 @@ impl Store {
         let _ = fs::rename(self.folder.join(FILE), self.folder.join("session.bad.json"));
         let mut ids: Vec<u64> = self.kept().map(|(id, _)| id).collect();
         ids.sort_unstable();
-        let tabs = ids.into_iter().map(|id| Tab {
-            id,
-            name: format!("Recovered {id}"),
-            unsaved: true,
-            ..Tab::default()
-        });
         Session {
-            tabs: tabs.collect(),
+            tabs: ids.into_iter().map(recovered).collect(),
             ..Session::default()
         }
     }
@@ -88,13 +120,12 @@ impl Store {
         entries.filter_map(|entry| {
             let path = entry.path();
             let id = path.file_name()?.to_str()?.strip_suffix(".txt")?;
-            Some((id.parse().ok()?, path))
+            Some((id.parse().ok().filter(|id| *id <= LAST_ID)?, path))
         })
     }
 
-    pub fn text(&self, id: u64) -> io::Result<String> {
-        let bytes = fs::read(self.text_path(id))?;
-        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    pub fn text(&self, id: u64) -> io::Result<Rope> {
+        load_kept(&self.text_path(id))
     }
 
     fn text_path(&self, id: u64) -> PathBuf {
@@ -118,6 +149,15 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+fn recovered(id: u64) -> Tab {
+    Tab {
+        id,
+        name: format!("Recovered {id}"),
+        unsaved: true,
+        ..Tab::default()
     }
 }
 

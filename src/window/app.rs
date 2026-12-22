@@ -7,12 +7,12 @@ mod search;
 
 use super::{
     page::{Page, View},
-    paint::{self, Canvas, DARK, LIGHT, Surface, Theme, rect},
+    paint::{self, Canvas, DARK, LIGHT, Surface, Theme, Tools, rect},
     system::{self, Row, State},
 };
 use notepad_rs::{
     document::{Change, Document, Kind, Selection},
-    format::{self, Decoded},
+    load::{Loaded, load},
     session::{self, Saver, Session, Store},
 };
 use ropey::Rope;
@@ -40,6 +40,8 @@ pub const COUNT: usize = 4;
 pub const NOTICE: u32 = WM_APP;
 /// Posted by the thread that searches when it has an answer.
 pub const ANSWER: u32 = WM_APP + 1;
+#[cfg(debug_assertions)]
+pub const RESCALE: u32 = WM_APP + 2;
 
 const CLOSED: usize = 20;
 /// In percent.
@@ -290,7 +292,7 @@ impl App {
             answers: Vec::new(),
             keeping: false,
             write,
-            surface: Surface::new(window)?,
+            surface: Surface::new(window, None),
             page,
             label,
             status,
@@ -319,6 +321,12 @@ impl App {
         }
         app.activate(session.active);
         Ok(app)
+    }
+
+    /// Draws from now on, starting with everything.
+    pub fn start_drawing(&mut self, tools: Tools) {
+        self.surface.tools = Some(tools);
+        self.redraw_all();
     }
 
     fn px(&self, size: i32) -> i32 {
@@ -468,6 +476,9 @@ impl App {
 
     pub fn resize(&mut self, width: i32, height: i32) {
         (self.width, self.height) = (width, height);
+        if width <= 0 {
+            return; // minimized
+        }
         let area = self.text_area();
         self.page.resize(area.right - area.left, area.bottom - area.top);
         let (doc, view, page) = self.parts();
@@ -557,6 +568,7 @@ impl App {
         if view.offset != before {
             self.redraw_page();
         }
+        self.uncover_caret();
         self.place_caret();
     }
 
@@ -1084,7 +1096,7 @@ impl App {
             self.redraw_rows(top.unwrap_or(0), i32::MAX / 2);
             self.redraw(self.scrollbar());
         }
-        if !before.is_empty() && !change.lines_moved && !same {
+        if !before.is_empty() && !change.lines_moved {
             self.redraw_page();
         }
         self.selection_changed(before, true);
@@ -1412,7 +1424,7 @@ impl App {
         !matches!(self.drag, Drag::None)
     }
 
-    pub fn mouse_up(&mut self, x: i32, y: i32) {
+    pub fn end_drag(&mut self) {
         if self.is_dragging() {
             self.drag = Drag::None;
             self.redraw(self.scrollbar());
@@ -1420,6 +1432,10 @@ impl App {
                 let _ = KillTimer(Some(self.window), DRAG);
             }
         }
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32) {
+        self.end_drag();
         let part = self.part_at(x, y);
         if self.release(part) {
             match part {
@@ -1485,7 +1501,7 @@ impl App {
         let kept = record.unsaved.then(|| self.store.text(record.id));
         let read = match (kept, path) {
             (Some(Ok(text)), _) => {
-                let file = Decoded {
+                let file = Loaded {
                     text,
                     encoding: record.encoding,
                     line_ending: record.line_ending,
@@ -1493,7 +1509,7 @@ impl App {
                 Ok(Document::unsaved(file))
             }
             (Some(Err(error)), _) => Err(error),
-            (None, Some(path)) => fs::read(path).map(|bytes| Document::new(format::decode(&bytes))),
+            (None, Some(path)) => load(path).map(Document::loaded),
             (None, None) => Ok(Document::default()),
         };
         match read {
@@ -1594,8 +1610,8 @@ impl App {
         let mut tab = Tab::from_record(tab);
         if let Some(text) = text {
             let (encoding, line_ending) = (tab.record.encoding, tab.record.line_ending);
-            let mut doc = Document::unsaved(Decoded {
-                text: text.to_string(),
+            let mut doc = Document::unsaved(Loaded {
+                text,
                 encoding,
                 line_ending,
             });
@@ -1619,13 +1635,14 @@ impl App {
         if let Some(tab) = self.find(&path) {
             return self.activate(tab);
         }
-        let doc = match fs::read(&path) {
-            Ok(bytes) => Document::new(format::decode(&bytes)),
+        let doc = match load(&path) {
+            Ok(file) => Document::loaded(file),
             // A name that does not exist yet becomes a file when it is saved.
             Err(error) if error.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {
-                Document::unsaved(Decoded {
-                    text: String::new(),
-                    ..format::decode(b"")
+                Document::unsaved(Loaded {
+                    text: Rope::new(),
+                    encoding: Default::default(),
+                    line_ending: Default::default(),
                 })
             }
             Err(error) => return self.tell(format!("{} could not be opened.\n\n{error}", path.display())),
@@ -1662,12 +1679,14 @@ impl App {
 
     // Keeping what is not saved
 
-    /// Text is on the disk a second after it is typed, also if the computer turns off.
+    /// Text is on the disk a second after it is typed, also if the computer turns off. The whole
+    /// text is written, so a very long one waits more: up to ten seconds.
     fn keep_soon(&mut self) {
         if !self.keeping {
             self.keeping = true;
+            let megabytes = (self.doc().text().len_bytes() >> 20) as u32;
             unsafe {
-                SetTimer(Some(self.window), KEEP, 1000, None);
+                SetTimer(Some(self.window), KEEP, 1000 + (megabytes * 100).min(9000), None);
             }
         }
     }

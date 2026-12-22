@@ -11,7 +11,7 @@ use std::{
     ops::{ControlFlow, Range},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -108,7 +108,7 @@ impl Query {
                 _ => Reach::Line,
             }
         };
-        let config = Regex::config().nfa_size_limit(Some(10 << 20));
+        let config = Regex::config().nfa_size_limit(Some(2 << 20));
         let build = |hir: &Hir| Regex::builder().configure(config.clone()).build_from_hir(hir).ok();
         let regex = build(&hir)?;
         let relaxed = if reach == Reach::Line && hir.properties().look_set().contains_word_unicode() {
@@ -365,6 +365,65 @@ impl Query {
         Ok((if selected { (before + 1).min(total) } else { 0 }, total))
     }
 
+    /// Works out the text with all matches replaced. None when there are none.
+    pub fn replace_all(
+        &self,
+        text: &Rope,
+        with: &Replacement,
+        caret: usize,
+        stop: Stop,
+    ) -> Result<Option<Replaced>, Stopped> {
+        let mut caret = text.char_to_byte(caret);
+        let (mut count, mut first, mut last) = (0, 0, 0);
+        let (mut added, mut taken) = (0, 0);
+        let (mut all, mut new) = (String::new(), String::new());
+        self.scan(text, 0..text.len_bytes(), stop, |found| {
+            self.expand(&found, with, &mut new);
+            let found = found.range();
+            if count == 0 {
+                first = found.start;
+            } else {
+                all.extend(text.byte_slice(last..found.start).chunks());
+            }
+            all.push_str(&new);
+            if found.end <= caret {
+                added += new.len();
+                taken += found.len();
+            } else if found.start < caret {
+                caret = found.start;
+            }
+            last = found.end;
+            count += 1;
+            // Each match may be replaced by many times its size.
+            if all.len() > LARGEST {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        if count == 0 {
+            return Ok(None);
+        }
+        let too_large = all.len() > LARGEST;
+        // The caret is after `first` whenever something before it was replaced.
+        let caret = caret + added - taken;
+        let caret = if caret <= first {
+            text.byte_to_char(caret)
+        } else if caret - first <= all.len() {
+            text.byte_to_char(first) + all[..caret - first].chars().count()
+        } else {
+            text.byte_to_char(first)
+                + all.chars().count()
+                + text.byte_slice(last..caret - all.len() - first + last).len_chars()
+        };
+        Ok(Some(Replaced {
+            count,
+            range: text.byte_to_char(first)..text.byte_to_char(last),
+            text: if too_large { None } else { Some(all) },
+            caret,
+        }))
+    }
+
     /// Prepares the text that takes the place of the matches. In an expression, `$1` is what the
     /// first group found, `$0` the whole match, and `\\n` and `\\t` are a new line and a tab.
     pub fn with(&self, text: &str, line_ending: &str) -> Replacement {
@@ -401,7 +460,7 @@ impl Query {
 }
 
 /// What takes the place of a match. See `Query::with`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Replacement {
     text: String,
     has_groups: bool,
@@ -459,11 +518,26 @@ fn map(hir: Hir, change: &dyn Fn(HirKind) -> HirKind) -> Hir {
     }
 }
 
+/// No replacement makes a text with more bytes.
+const LARGEST: usize = 512 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub count: usize,
+    /// From the first match to the last, in characters.
+    pub range: Range<usize>,
+    /// What goes there, or None when it would be too large.
+    pub text: Option<String>,
+    /// Where the caret is afterwards, at the same text as before.
+    pub caret: usize,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     Found(Option<Found>),
     /// As `Query::count` gives them, for the match that was just found.
     Count(usize, usize),
+    Replaced(Option<Replaced>),
 }
 
 struct Job {
@@ -473,61 +547,121 @@ struct Job {
     step: Option<Step>,
     selection: Range<usize>,
     count: bool,
+    /// Replaces everything instead, with the caret at the end of the selection.
+    replace: Option<Replacement>,
+}
+
+impl Job {
+    fn run(&self, stop: Stop, answer: &dyn Fn(Answer)) -> Result<(), Stopped> {
+        if stop() {
+            return Err(Stopped);
+        }
+        if let Some(with) = &self.replace {
+            let caret = self.selection.end;
+            answer(Answer::Replaced(self.query.replace_all(&self.text, with, caret, stop)?));
+            return Ok(());
+        }
+        let mut selection = self.selection.clone();
+        if let Some(step) = self.step {
+            let found = self.query.find(&self.text, step, selection.clone(), stop)?;
+            let range = found.as_ref().map(|found| found.range.clone());
+            answer(Answer::Found(found));
+            match range {
+                Some(range) => selection = range,
+                None => return Ok(()),
+            }
+        }
+        if self.count {
+            let (index, total) = self.query.count(&self.text, selection, stop)?;
+            answer(Answer::Count(index, total));
+        }
+        Ok(())
+    }
 }
 
 /// The thread that searches. Only the answers to the last question arrive.
 pub struct Finder {
-    jobs: mpsc::Sender<Job>,
+    worker: Worker,
+    /// Gives each new thread what it needs to answer.
+    start: Box<dyn Fn() -> Worker>,
     answers: mpsc::Receiver<(u64, Answer)>,
     current: Arc<AtomicU64>,
 }
 
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    /// Jobs that did not end.
+    busy: Arc<AtomicUsize>,
+}
+
 impl Finder {
     /// `wake` runs on the other thread after each answer.
-    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let (jobs, received) = mpsc::channel::<Job>();
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (send, answers) = mpsc::channel();
         let current = Arc::new(AtomicU64::new(0));
-        let newest = current.clone();
-        thread::spawn(move || {
-            for job in received {
-                let stop = || newest.load(Ordering::Relaxed) != job.number;
-                let answer = |answer| {
-                    let _ = send.send((job.number, answer));
-                    wake();
-                };
-                let mut selection = job.selection.clone();
-                if let Some(step) = job.step {
-                    let Ok(found) = job.query.find(&job.text, step, selection.clone(), &stop) else {
-                        continue;
+        let (newest, wake) = (current.clone(), Arc::new(wake));
+        let start = move || {
+            let (jobs, received) = mpsc::channel::<Job>();
+            let busy = Arc::new(AtomicUsize::new(0));
+            let worker = Worker {
+                jobs,
+                busy: busy.clone(),
+            };
+            let (send, newest, wake) = (send.clone(), newest.clone(), wake.clone());
+            thread::spawn(move || {
+                for job in received {
+                    let answer = |answer| {
+                        let _ = send.send((job.number, answer));
+                        wake();
                     };
-                    let range = found.as_ref().map(|found| found.range.clone());
-                    answer(Answer::Found(found));
-                    match range {
-                        Some(range) => selection = range,
-                        None => continue,
-                    }
+                    let _ = job.run(&|| newest.load(Ordering::Relaxed) != job.number, &answer);
+                    busy.fetch_sub(1, Ordering::Release);
                 }
-                if job.count
-                    && let Ok((index, total)) = job.query.count(&job.text, selection, &stop)
-                {
-                    answer(Answer::Count(index, total));
-                }
-            }
-        });
-        Self { jobs, answers, current }
+            });
+            worker
+        };
+        Self {
+            worker: start(),
+            start: Box::new(start),
+            answers,
+            current,
+        }
     }
 
-    pub fn ask(&self, text: Rope, query: Arc<Query>, step: Option<Step>, selection: Range<usize>, count: bool) {
-        self.cancel();
-        let _ = self.jobs.send(Job {
-            number: self.current.load(Ordering::Relaxed),
+    pub fn ask(&mut self, text: Rope, query: Arc<Query>, step: Option<Step>, selection: Range<usize>, count: bool) {
+        self.send(Job {
+            number: 0,
             text,
             query,
             step,
             selection,
             count,
+            replace: None,
         });
+    }
+
+    pub fn replace_all(&mut self, text: Rope, query: Arc<Query>, with: Replacement, caret: usize) {
+        self.send(Job {
+            number: 0,
+            text,
+            query,
+            step: None,
+            selection: caret..caret,
+            count: false,
+            replace: Some(with),
+        });
+    }
+
+    fn send(&mut self, job: Job) {
+        self.cancel();
+        let number = self.current.load(Ordering::Relaxed);
+        // Some expressions take seconds inside one block, where nothing can stop them. The thread
+        // is left alone, ends with that block, and does not keep the next search waiting.
+        if self.worker.busy.load(Ordering::Acquire) > 0 {
+            self.worker = (self.start)();
+        }
+        self.worker.busy.fetch_add(1, Ordering::Relaxed);
+        let _ = self.worker.jobs.send(Job { number, ..job });
     }
 
     /// Stops the search, and drops the answers that were not read.
@@ -715,8 +849,21 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_does_not_end_is_left_behind() {
+        let mut finder = Finder::new(|| {});
+        let text = Rope::from_str(&"a".repeat(BLOCK));
+        let slow = Arc::new(Query::new("a{0,8000}b", REGEX).unwrap());
+        finder.ask(text.clone(), slow, Some(Step::Next), 0..0, true);
+        assert_eq!(finder.answer(Duration::from_millis(50)), None);
+        let quick = Arc::new(Query::new("aa", ANY).unwrap());
+        finder.ask(text, quick, Some(Step::Next), 0..0, false);
+        let answer = finder.answer(Duration::from_secs(1));
+        assert!(matches!(answer, Some(Answer::Found(Some(_)))), "{answer:?}");
+    }
+
+    #[test]
     fn only_the_last_question_is_answered() {
-        let finder = Finder::new(|| {});
+        let mut finder = Finder::new(|| {});
         let text = Rope::from_str(&"abc ".repeat(200_000));
         let wait = Duration::from_secs(10);
         for query in ["a", "b", "c"] {

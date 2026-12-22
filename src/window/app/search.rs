@@ -23,7 +23,8 @@ pub struct Search {
     count: Option<(usize, usize)>,
     /// The match that was selected last.
     found: Option<Range<usize>>,
-    replaced: Option<usize>,
+    /// What the panel says after replacing everything, or while that is being done.
+    note: Option<String>,
 }
 
 struct Pending {
@@ -39,10 +40,10 @@ impl App {
 
     /// What the panel says next to the text to find.
     pub fn search_label(&self) -> String {
-        match (&self.search.query, self.search.replaced, self.search.count) {
+        match (&self.search.query, &self.search.note, self.search.count) {
             (None, ..) if self.search.text.is_empty() => String::new(),
             (None, ..) => "Not valid".to_owned(),
-            (_, Some(count), _) => format!("{count} replaced"),
+            (_, Some(note), _) => note.clone(),
             (.., Some((_, 0))) => "No results".to_owned(),
             (.., Some((0, total))) => format!("{total} found"),
             (.., Some((index, total))) => format!("{index} of {total}"),
@@ -78,7 +79,7 @@ impl App {
         if let Some(finder) = &self.search.finder {
             finder.cancel();
         }
-        (self.search.pending, self.search.count, self.search.replaced) = (None, None, None);
+        (self.search.pending, self.search.count, self.search.note) = (None, None, None);
     }
 
     /// The selection goes back to a caret when it was only there to show a match.
@@ -101,21 +102,24 @@ impl App {
         true
     }
 
+    fn finder(&mut self) -> &mut Finder {
+        let window = self.window.0 as usize;
+        self.search.finder.get_or_insert_with(|| {
+            Finder::new(move || unsafe {
+                let _ = PostMessageW(Some(HWND(window as _)), ANSWER, WPARAM(0), LPARAM(0));
+            })
+        })
+    }
+
     fn ask(&mut self, step: Option<Step>) {
         let Some(query) = self.search.query.clone() else { return };
-        let window = self.window.0 as usize;
         let selection = self.doc().selection().range();
         let on_match = self.search.found.as_ref() == Some(&selection);
         let counted = on_match && step != Some(Step::Near) && self.search.count.is_some_and(|(index, _)| index > 0);
         let text = self.doc().text().clone();
-        self.search.replaced = None;
+        self.search.note = None;
         self.search.pending = step.map(|step| Pending { step, counted });
-        let finder = self.search.finder.get_or_insert_with(|| {
-            Finder::new(move || unsafe {
-                let _ = PostMessageW(Some(HWND(window as _)), ANSWER, WPARAM(0), LPARAM(0));
-            })
-        });
-        finder.ask(text, query, step, selection, !counted);
+        self.finder().ask(text, query, step, selection, !counted);
         if step.is_some() {
             self.take_answer(SOON);
         }
@@ -150,6 +154,18 @@ impl App {
                     .clamp(1, *total);
                 }
                 self.show_match(found.range);
+            }
+            Answer::Replaced(replaced) => {
+                let note = match &replaced {
+                    None => "0 replaced".to_owned(),
+                    Some(replaced) if replaced.text.is_none() => "Too large".to_owned(),
+                    Some(replaced) => format!("{} replaced", replaced.count),
+                };
+                if let Some(replaced) = replaced.filter(|replaced| replaced.text.is_some()) {
+                    self.edit(|doc| doc.replace_all(replaced));
+                }
+                self.forget_answers();
+                self.search.note = Some(note);
             }
         }
         self.redraw_panel();
@@ -189,7 +205,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.window), COUNT);
         }
-        if self.search.pending.is_none() && self.search.count.is_none() && self.search.replaced.is_none() {
+        if self.search.pending.is_none() && self.search.count.is_none() && self.search.note.is_none() {
             self.ask(None);
         }
     }
@@ -210,14 +226,13 @@ impl App {
 
     pub fn replace_all(&mut self, with: &str) {
         let Some(query) = self.search.query.clone() else { return };
-        let mut count = 0;
-        self.edit(|doc| {
-            let (replaced, change) = doc.replace_all(&query, with);
-            count = replaced;
-            change
-        });
+        let doc = self.doc();
+        let with = query.with(with, doc.line_ending.as_str());
+        let (text, caret) = (doc.text().clone(), doc.selection().head);
         self.forget_answers();
-        self.search.replaced = Some(count);
+        self.search.note = Some("Replacing…".to_owned());
+        self.finder().replace_all(text, query, with, caret);
+        self.take_answer(SOON);
         self.redraw_panel();
     }
 

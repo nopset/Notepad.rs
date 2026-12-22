@@ -66,14 +66,24 @@ impl Drop for Bitmap {
 
 pub struct Surface {
     window: HWND,
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    round: ID2D1StrokeStyle,
+    /// Nothing is drawn before they are here.
+    pub tools: Option<Tools>,
     bitmap: Option<Bitmap>,
 }
 
-impl Surface {
-    pub fn new(window: HWND) -> Result<Self> {
+/// What Direct2D draws with. It takes long to load, for a program that starts this fast.
+pub struct Tools {
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    round: ID2D1StrokeStyle,
+}
+
+// SAFETY: these objects belong to no thread. They only cannot be used by two at the same time, and
+// there is one Tools, which is given from one thread to the other.
+unsafe impl Send for Tools {}
+
+impl Tools {
+    pub fn new() -> Result<Self> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -94,13 +104,17 @@ impl Surface {
                 ..Default::default()
             };
             let round = factory.CreateStrokeStyle(&round, None)?;
-            Ok(Self {
-                window,
-                target,
-                brush,
-                round,
-                bitmap: None,
-            })
+            Ok(Self { target, brush, round })
+        }
+    }
+}
+
+impl Surface {
+    pub fn new(window: HWND, tools: Option<Tools>) -> Self {
+        Self {
+            window,
+            tools,
+            bitmap: None,
         }
     }
 
@@ -157,20 +171,17 @@ impl Surface {
 
     /// Draws one part of the window and copies it there.
     pub fn draw(&self, part: RECT, draw: impl FnOnce(&Canvas)) {
-        let Some(bitmap) = &self.bitmap else { return };
+        let (Some(bitmap), Some(Tools { target, brush, round })) = (&self.bitmap, &self.tools) else {
+            return;
+        };
         unsafe {
-            if self.target.BindDC(bitmap.dc, &part).is_err() {
+            if target.BindDC(bitmap.dc, &part).is_err() {
                 return;
             }
-            self.target.BeginDraw();
-            self.target
-                .SetTransform(&Matrix3x2::translation(-part.left as f32, -part.top as f32));
-            draw(&Canvas {
-                target: &self.target,
-                brush: &self.brush,
-                round: &self.round,
-            });
-            let _ = self.target.EndDraw(None, None);
+            target.BeginDraw();
+            target.SetTransform(&Matrix3x2::translation(-part.left as f32, -part.top as f32));
+            draw(&Canvas { target, brush, round });
+            let _ = target.EndDraw(None, None);
         }
         self.copy(part);
     }

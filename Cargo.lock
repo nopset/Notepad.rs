@@ -82,6 +82,7 @@ name = "notepad-rs"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "memchr",
  "regex-automata",
  "regex-syntax",
  "ropey",

@@ -3,6 +3,7 @@
 //! Opening and saving a file without editing it must give back the same bytes.
 
 use encoding_rs::WINDOWS_1252;
+use memchr::memchr2_iter;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -37,15 +38,20 @@ impl LineEnding {
     /// The most common line ending, used for new lines. CRLF when there is none.
     pub fn detect(text: &str) -> Self {
         let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
-        let mut bytes = text.bytes().peekable();
-        while let Some(byte) = bytes.next() {
-            match byte {
-                b'\r' if bytes.next_if_eq(&b'\n').is_some() => crlf += 1,
+        let bytes = text.as_bytes();
+        for at in memchr2_iter(b'\r', b'\n', bytes) {
+            match bytes[at] {
+                b'\r' if bytes.get(at + 1) == Some(&b'\n') => crlf += 1,
                 b'\r' => cr += 1,
-                b'\n' => lf += 1,
-                _ => {}
+                _ if at > 0 && bytes[at - 1] == b'\r' => {}
+                _ => lf += 1,
             }
         }
+        Self::most(crlf, lf, cr)
+    }
+
+    /// From how many there are of each.
+    pub fn most(crlf: usize, lf: usize, cr: usize) -> Self {
         if crlf >= lf && crlf >= cr {
             Self::CrLf
         } else if lf >= cr {

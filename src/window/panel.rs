@@ -7,7 +7,7 @@
 use super::{
     app::Command,
     command, down, high, low,
-    paint::{self, Canvas, Surface, rect},
+    paint::{self, Canvas, Surface, Tools, rect},
     shortcut, watch_mouse, with,
 };
 use notepad_rs::search::Options;
@@ -275,7 +275,7 @@ pub fn place() {
                 let middle = paint::label_format(&write, 13.0 * scale, false)?;
                 middle.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 Ok(Look {
-                    surface: Surface::new(windows.panel)?,
+                    surface: Surface::new(windows.panel, Some(Tools::new()?)),
                     middle,
                     count: paint::label_format(&write, 12.0 * scale, true)?,
                     font,

@@ -18,6 +18,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
+    thread,
 };
 use windows::{
     Win32::{
@@ -121,6 +122,8 @@ fn start() -> Result<()> {
         return Ok(());
     }
 
+    // This takes about as long as making and showing the window, which goes on meanwhile.
+    let tools = thread::spawn(paint::Tools::new);
     let session = Store::new(folder.clone()).load();
     unsafe {
         let module = GetModuleHandleW(None)?;
@@ -159,6 +162,8 @@ fn start() -> Result<()> {
         DragAcceptFiles(window, true);
         fit(window);
         let _ = ShowWindow(window, show);
+        let tools = tools.join().expect("this thread does not panic")?;
+        with(|app| app.start_drawing(tools));
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -321,6 +326,11 @@ fn part_at(window: HWND, l: LPARAM) -> Part {
     with(|app| app.part_at(at.x, at.y)).unwrap_or(Part::None)
 }
 
+fn rescale(dpi: u32) {
+    with(|app| app.rescale(dpi));
+    panel::place();
+}
+
 fn watch_mouse(window: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -443,6 +453,10 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 if let Some(Some((rows, y))) = menu {
                     system::menu(window, 0, y, &rows);
                 }
+                Some(0)
+            }
+            WM_CAPTURECHANGED if l.0 != window.0 as isize => {
+                with(|app| app.end_drag());
                 Some(0)
             }
             WM_MBUTTONUP => {
@@ -586,11 +600,16 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 Some(0)
             }
             WM_DPICHANGED => {
-                with(|app| app.rescale(w.0 as u32 & 0xFFFF));
+                rescale(w.0 as u32 & 0xFFFF);
                 let r = *(l.0 as *const RECT);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
-                panel::place();
+                Some(0)
+            }
+            // For tests: Windows does not let another program send the message above.
+            #[cfg(debug_assertions)]
+            app::RESCALE => {
+                rescale(w.0 as u32);
                 Some(0)
             }
             WM_SETTINGCHANGE if l.0 != 0 && PCWSTR(l.0 as _).as_wide() == w!("ImmersiveColorSet").as_wide() => {
@@ -609,9 +628,9 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 DragFinish(drop);
                 Some(0)
             }
-            WM_COPYDATA => {
+            WM_COPYDATA if l.0 != 0 => {
                 let data = &*(l.0 as *const COPYDATASTRUCT);
-                if data.dwData == 1 && data.cbData > 0 {
+                if data.dwData == 1 && data.cbData > 1 && !data.lpData.is_null() {
                     let text = std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2);
                     for path in text.split(|unit| *unit == 0).filter(|path| !path.is_empty()) {
                         let path = std::ffi::OsString::from_wide(path);

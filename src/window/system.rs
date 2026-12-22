@@ -15,7 +15,11 @@ use windows::{
     core::*,
 };
 
+/// NOTEPAD_RS_THEME is for tests, which must not change the theme of the user.
 pub fn is_dark() -> bool {
+    if let Some(theme) = std::env::var_os("NOTEPAD_RS_THEME") {
+        return theme == "dark";
+    }
     let mut light = 1u32;
     let mut size = 4;
     unsafe {
