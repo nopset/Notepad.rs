@@ -13,31 +13,43 @@ Plain text editor for Windows, written in Rust with Win32, DirectWrite and Direc
 
 ## Speed
 
-| | Start | Open 100 MB | Type | Type in 100 MB | Memory | Memory, 100 MB |
-|---|---:|---:|---:|---:|---:|---:|
-| **notepad.rs** | **55 ms** | **108 ms** | 1.7 ms | **2.0 ms** | 10 MB | 131 MB |
-| Classic Windows Notepad 10.0.26100 | 74 ms | 687 ms | 1.4 ms | 17.7 ms | **6 MB** | 214 MB |
-| Notepad4 26.12 | 101 ms | 278 ms | 9.2 ms | 44.5 ms | **6 MB** | **118 MB** |
-| Notepad3 7.26 | 488 ms | 2176 ms | **0.9 ms** | 2.4 ms | 67 MB | 342 MB |
-| Notepad++ 8.9.9 | 808 ms | 1005 ms | 6.1 ms | 6.1 ms | 227 MB | 442 MB |
+Measured by what the screen shows, in milliseconds. Medians; the best of each column is in bold.
 
-With a single processor core, notepad.rs starts in 93 ms and opens 100 MB in 250 ms; the classic Notepad takes 91
-and 879 ms, and Notepad4 131 and 365 ms.
+| | Window seen | Ready | Ready, 100 MB | End of 100 MB seen | Letter | Letter, 1 MB | Letter, 100 MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **notepad.rs** | **30** | **257** | **284** | **309** | 11 | 11 | 10 |
+| Windows 11 Notepad 11.2609 | 179 | 391 | 376 | 3675 | 11 | 12 | 18 |
+| Classic Notepad 10.0.26100 | 44 | 269 | 405 | 425 | 9 | 10 | 24 |
+| Notepad4 26.12 | 49 | 276 | 356 | 1102 | 10 | 10 | 46 |
+| Notepad3 7.26 | 103 | 330 | 1210 | 3806 | **7** | **7** | **7** |
+| Notepad++ 8.9.9 | 282 | 505 | 599 | 624 | 9 | 22 | 1329 |
 
-How it was measured:
+| Private memory, MB | Empty | 1 MB | 100 MB |
+|---|---:|---:|---:|
+| **notepad.rs** | 10 | 15 | **132** |
+| Windows 11 Notepad | 101 | 110 | 683 |
+| Classic Notepad | **3** | **6** | 210 |
+| Notepad4 | 60 | 70 | 180 |
+| Notepad3 | 62 | 87 | 339 |
+| Notepad++ | 65 | 69 | 280 |
 
-- Windows 11, Ryzen 7 5700X, programs and files already in the disk cache. Medians of 9 starts, of 3 starts with the
-  file, and of up to 200 letters typed at the start of the text.
-- Start ends when the window is drawn and answers. Type goes from the letter reaching the window to it being drawn. Memory is private memory.
-- The windows were on a desktop that is not shown, where drawing by the graphics card is not representative, so
-  Notepad4, Notepad3 and Notepad++ were set to draw with GDI. Auto-completion was off in Notepad4 and Notepad++, and
-  so was word wrap in Notepad4, which makes them faster. notepad.rs had its default settings, with word wrap on.
-- The Notepad of the Microsoft Store was not measured.
+- **Window seen** is the first picture of the window. **Ready** is when it has its final look, and includes the opening
+  animation of Windows, which is the same for all. **End seen** counts from the start, with Ctrl+End pressed as soon
+  as the program is ready, so it shows when the whole file is there. **Letter** goes from the key to the letter.
+- Windows 11, Ryzen 7 5700X, GeForce RTX 4060, 239 Hz: the screen changes every 4 ms, and smaller differences mean
+  nothing. 7 starts of each kind, with the programs taking turns, and 60 letters.
+- Every program had its default settings, except for the warning of Notepad3 about large files, which was off. All had
+  the same window size but the Windows 11 Notepad, which opens in its own, larger one.
+- Programs and files were already in the disk cache.
+- Notepad++ takes this long to show a letter in large files because it completes words, which notepad.rs does not do.
+  Without that it takes a few milliseconds.
 
-[tests/compare.rs](tests/compare.rs) makes these measurements.
+[tests/screen.rs](tests/screen.rs) makes these measurements. [tests/compare.rs](tests/compare.rs) measures without
+showing windows. There, with a single processor core, notepad.rs starts in 93 ms and opens 100 MB in 250 ms; the
+classic Notepad takes 91 and 879 ms, and Notepad4 131 and 365 ms.
 
-The other programs do more: Notepad4, Notepad3 and Notepad++ are code editors. Notepad4 needs less memory. notepad.rs
-is for plain notes, and has no screen reader support for the text yet.
+Notepad4, Notepad3 and Notepad++ are code editors and do much more. notepad.rs is for plain notes, and has no screen
+reader support for the text yet.
 
 ## How it works
 
