@@ -5,8 +5,48 @@ edition = "2024"
 description = "A simple, fast notepad for Windows"
 publish = false
 
+[lib]
+name = "notepad_rs"
+
 [dependencies]
 encoding_rs = "0.8"
+# Only \n, \r\n and \r end a line, as in the line endings that a file can have.
+ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_Xps",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_Ime",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-numerics = "0.3"
+
+[build-dependencies]
+winresource = "0.1"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -15,3 +55,4 @@ unsafe_op_in_unsafe_fn = "deny"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

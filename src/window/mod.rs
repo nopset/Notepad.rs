@@ -1,0 +1,584 @@
+//! The window and its messages.
+
+mod app;
+mod files;
+mod page;
+mod paint;
+mod system;
+
+use app::{App, Command, Part};
+use notepad_rs::session::{Session, Store};
+use std::{
+    cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{DataExchange::COPYDATASTRUCT, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        UI::{
+            Controls::WM_MOUSELEAVE,
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            Input::{Ime::*, KeyboardAndMouse::*},
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::*,
+};
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs with the state of the window. None when it is in use further up, by a message that Windows
+/// sent in the middle of another one.
+fn with<R>(run: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(run))
+}
+
+/// Unsaved text and the open tabs. NOTEPAD_RS_DATA is for tests.
+fn data_folder() -> PathBuf {
+    if let Some(folder) = std::env::var_os("NOTEPAD_RS_DATA") {
+        return folder.into();
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    local.join("notepad.rs")
+}
+
+/// Sends the files to the window that is already open. Two of them would write the same session.
+fn give_to_open_window(class: &HSTRING, files: &[PathBuf]) -> bool {
+    let mut window = None;
+    // The other one may be starting or closing.
+    for _ in 0..40 {
+        window = unsafe { FindWindowW(class, None) }.ok();
+        if window.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let Some(window) = window else { return false };
+    let mut paths: Vec<u16> = Vec::new();
+    for file in files {
+        paths.extend(file.as_os_str().encode_wide().chain([0]));
+    }
+    let data = COPYDATASTRUCT {
+        dwData: 1,
+        cbData: (paths.len() * 2) as u32,
+        lpData: paths.as_mut_ptr().cast(),
+    };
+    unsafe {
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let _ = AllowSetForegroundWindow(process);
+        SendMessageW(
+            window,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&raw const data as isize)),
+        );
+    }
+    true
+}
+
+pub fn run() {
+    if let Err(error) = start() {
+        system::message(
+            HWND::default(),
+            &format!("notepad.rs could not start.\n\n{error}"),
+            MB_OK,
+        );
+    }
+}
+
+fn start() -> Result<()> {
+    let files: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(|file| std::path::absolute(&file).unwrap_or(file.into()))
+        .collect();
+    let folder = data_folder();
+    // Each data folder has its own window.
+    let mut hash = DefaultHasher::new();
+    folder.hash(&mut hash);
+    let class = HSTRING::from(format!("notepad.rs-{:x}", hash.finish()));
+    let _only = unsafe { CreateMutexW(None, false, &class)? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && give_to_open_window(&class, &files) {
+        return Ok(());
+    }
+
+    let session = Store::new(folder.clone()).load();
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        let icon = LoadIconW(Some(module.into()), PCWSTR(1 as _)).unwrap_or_default();
+        let kind = WNDCLASSW {
+            lpfnWndProc: Some(receive),
+            hInstance: module.into(),
+            hIcon: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassW(&kind) == 0 {
+            return Err(Error::from_thread());
+        }
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            &class,
+            w!("notepad.rs"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            None,
+            Some(module.into()),
+            None,
+        )?;
+        let show = place(window, &session);
+        let app = App::new(window, folder, session)?;
+        APP.with(|state| *state.borrow_mut() = Some(app));
+        for file in &files {
+            with(|app| app.open(file));
+        }
+        DragAcceptFiles(window, true);
+        fit(window);
+        let _ = ShowWindow(window, show);
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        // Direct2D has to go while its libraries are still loaded.
+        drop(APP.with(|state| state.borrow_mut().take()));
+    }
+    Ok(())
+}
+
+/// Puts the window where it was, if there is still a monitor there.
+fn place(window: HWND, session: &Session) -> SHOW_WINDOW_CMD {
+    unsafe {
+        let last = session.window.map(|[left, top, right, bottom]| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        let seen = last.filter(|r| r.right > r.left && !MonitorFromRect(r, MONITOR_DEFAULTTONULL).is_invalid());
+        if let Some(last) = seen {
+            let place = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                showCmd: SW_HIDE.0 as u32,
+                rcNormalPosition: last,
+                ..Default::default()
+            };
+            let _ = SetWindowPlacement(window, &place);
+        } else {
+            let size = |size: u32| (size * GetDpiForWindow(window) / 96) as i32;
+            let _ = SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                size(900),
+                size(620),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if session.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWNORMAL
+        }
+    }
+}
+
+fn fit(window: HWND) {
+    let mut area = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut area) };
+    with(|app| app.resize(area.right, area.bottom));
+}
+
+fn down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0.into()) < 0 }
+}
+
+fn low(value: isize) -> i32 {
+    i32::from(value as i16)
+}
+
+fn high(value: isize) -> i32 {
+    i32::from((value >> 16) as i16)
+}
+
+/// The command of a shortcut.
+fn shortcut(key: VIRTUAL_KEY, shift: bool) -> Option<Command> {
+    Some(match (key, shift) {
+        (VK_N | VK_T, false) => Command::New,
+        (VK_O, false) => Command::Open,
+        (VK_S, false) => Command::Save,
+        (VK_S, true) => Command::SaveAs,
+        (VK_W | VK_F4, false) => Command::CloseTab,
+        (VK_T, true) => Command::Reopen,
+        (VK_TAB, false) => Command::NextTab,
+        (VK_TAB, true) => Command::PreviousTab,
+        (VK_Z, false) => Command::Undo,
+        (VK_Y, false) | (VK_Z, true) => Command::Redo,
+        (VK_X, false) => Command::Cut,
+        (VK_C | VK_INSERT, false) => Command::Copy,
+        (VK_V, false) => Command::Paste,
+        (VK_A, false) => Command::SelectAll,
+        _ => return None,
+    })
+}
+
+fn command(window: HWND, command: Command) {
+    match command {
+        Command::Open => files::open(window),
+        Command::Save => files::save(window, false),
+        Command::SaveAs => files::save(window, true),
+        Command::Exit => unsafe {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        _ => {
+            with(|app| app.command(command));
+        }
+    }
+}
+
+/// True when the key was used.
+fn key(window: HWND, key: VIRTUAL_KEY) -> bool {
+    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    // Ctrl and Alt together are AltGr, which types characters.
+    if ctrl
+        && !alt
+        && let Some(chosen) = shortcut(key, shift)
+    {
+        command(window, chosen);
+        return true;
+    }
+    match (key, shift, ctrl) {
+        (VK_INSERT, true, false) => command(window, Command::Paste),
+        (VK_DELETE, true, false) => command(window, Command::Cut),
+        _ => return with(|app| app.key(key, ctrl && !alt, shift)).unwrap_or(false),
+    }
+    true
+}
+
+/// The part of the window under a point of the screen.
+fn part_at(window: HWND, l: LPARAM) -> Part {
+    let mut at = POINT {
+        x: low(l.0),
+        y: high(l.0),
+    };
+    unsafe {
+        let _ = ScreenToClient(window, &mut at);
+    }
+    with(|app| app.part_at(at.x, at.y)).unwrap_or(Part::None)
+}
+
+fn watch_mouse(window: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE | flags,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = TrackMouseEvent(&mut track);
+    }
+}
+
+extern "system" fn receive(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match handle(window, message, w, l) {
+        Some(result) => LRESULT(result),
+        None => unsafe { DefWindowProcW(window, message, w, l) },
+    }
+}
+
+/// None leaves the message to Windows.
+fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
+    unsafe {
+        match message {
+            // The bar with the tabs takes the place of the title. The other borders stay.
+            WM_NCCALCSIZE if w.0 != 0 => {
+                let area = &mut *(l.0 as *mut RECT);
+                let top = area.top;
+                DefWindowProcW(window, message, w, l);
+                area.top = top;
+                if IsZoomed(window).as_bool() {
+                    // A maximized window is larger than the monitor by its borders.
+                    let dpi = GetDpiForWindow(window);
+                    let border = |size| GetSystemMetricsForDpi(size, dpi);
+                    area.top += border(SM_CYSIZEFRAME) + border(SM_CXPADDEDBORDER);
+                }
+                Some(0)
+            }
+            WM_NCHITTEST => {
+                let borders = DefWindowProcW(window, message, w, l).0;
+                if borders != HTCLIENT as isize && borders != HTCAPTION as isize {
+                    return Some(borders);
+                }
+                let mut at = POINT {
+                    x: low(l.0),
+                    y: high(l.0),
+                };
+                let _ = ScreenToClient(window, &mut at);
+                let part = part_at(window, l);
+                let buttons = matches!(part, Part::Minimize | Part::Maximize | Part::Close);
+                let edge = if buttons { 3 } else { 6 };
+                if at.y < edge * GetDpiForWindow(window) as i32 / 96 && !IsZoomed(window).as_bool() {
+                    return Some(HTTOP as isize);
+                }
+                // Windows shows its window layouts over HTMAXBUTTON.
+                let place = match part {
+                    Part::Minimize => HTMINBUTTON,
+                    Part::Maximize => HTMAXBUTTON,
+                    Part::Close => HTCLOSE,
+                    Part::Caption => HTCAPTION,
+                    _ => HTCLIENT,
+                };
+                Some(place as isize)
+            }
+            WM_NCMOUSEMOVE => {
+                let part = part_at(window, l);
+                with(|app| app.hover(part));
+                watch_mouse(window, TME_NONCLIENT);
+                None
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if [HTMINBUTTON, HTMAXBUTTON, HTCLOSE].contains(&(w.0 as u32)) => {
+                let part = part_at(window, l);
+                with(|app| app.press(part));
+                Some(0)
+            }
+            WM_NCLBUTTONUP if [HTMINBUTTON, HTMAXBUTTON, HTCLOSE].contains(&(w.0 as u32)) => {
+                let part = part_at(window, l);
+                if with(|app| app.release(part)) == Some(true) {
+                    let order = match part {
+                        Part::Minimize => SC_MINIMIZE,
+                        Part::Maximize if IsZoomed(window).as_bool() => SC_RESTORE,
+                        Part::Maximize => SC_MAXIMIZE,
+                        _ => SC_CLOSE,
+                    };
+                    let _ = PostMessageW(Some(window), WM_SYSCOMMAND, WPARAM(order as usize), LPARAM(0));
+                }
+                Some(0)
+            }
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+                with(|app| app.hover(Part::None));
+                Some(0)
+            }
+            WM_MOUSEMOVE => {
+                with(|app| {
+                    if app.is_dragging() {
+                        app.mouse_drag(low(l.0), high(l.0));
+                    } else {
+                        let part = app.part_at(low(l.0), high(l.0));
+                        app.hover(part);
+                    }
+                });
+                watch_mouse(window, TRACKMOUSEEVENT_FLAGS(0));
+                Some(0)
+            }
+            WM_LBUTTONDOWN => {
+                let shift = w.0 as u32 & MK_SHIFT_BIT != 0;
+                SetCapture(window);
+                with(|app| app.mouse_down(low(l.0), high(l.0), shift, GetMessageTime()));
+                Some(0)
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                let menu = with(|app| {
+                    let menu = app.part_at(low(l.0), high(l.0)) == Part::Menu && app.release(Part::Menu);
+                    app.mouse_up(low(l.0), high(l.0));
+                    menu.then(|| (app.main_menu(), app.bar_height()))
+                });
+                if let Some(Some((rows, y))) = menu {
+                    system::menu(window, 0, y, &rows);
+                }
+                Some(0)
+            }
+            WM_MBUTTONUP => {
+                with(|app| {
+                    if let Part::Tab(tab) | Part::CloseTab(tab) = app.part_at(low(l.0), high(l.0)) {
+                        app.close(tab);
+                    }
+                });
+                Some(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = (low(l.0), high(l.0));
+                let rows = with(|app| {
+                    (app.part_at(x, y) == Part::Text).then(|| {
+                        app.context_click(x, y);
+                        app.text_menu()
+                    })
+                });
+                if let Some(Some(rows)) = rows {
+                    system::menu(window, x, y, &rows);
+                }
+                Some(0)
+            }
+            // The menu key and Shift+F10.
+            WM_CONTEXTMENU if l.0 == -1 => {
+                let menu = with(|app| (app.text_menu(), app.caret_point().unwrap_or_default()));
+                if let Some((rows, at)) = menu {
+                    system::menu(window, at.x, at.y, &rows);
+                }
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                with(|app| app.wheel(high(w.0 as isize)));
+                Some(0)
+            }
+            WM_SETCURSOR if low(l.0) == HTCLIENT as i32 => {
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                let _ = ScreenToClient(window, &mut at);
+                let text = with(|app| app.part_at(at.x, at.y)) == Some(Part::Text);
+                SetCursor(LoadCursorW(None, if text { IDC_IBEAM } else { IDC_ARROW }).ok());
+                Some(1)
+            }
+            WM_KEYDOWN => key(window, VIRTUAL_KEY(w.0 as u16)).then_some(0),
+            WM_CHAR => {
+                with(|app| app.char(w.0 as u16));
+                Some(0)
+            }
+            // Alt alone would wait for a key of a menu that is not there.
+            WM_SYSCOMMAND if w.0 & 0xFFF0 == SC_KEYMENU as usize && l.0 == 0 => Some(0),
+            WM_COMMAND => {
+                if let Some(chosen) = Command::from_id(w.0 as u16) {
+                    command(window, chosen);
+                }
+                Some(0)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                let at = with(|app| app.caret_point()).flatten();
+                let context = ImmGetContext(window);
+                if let Some(at) = at {
+                    let form = COMPOSITIONFORM {
+                        dwStyle: CFS_POINT,
+                        ptCurrentPos: at,
+                        ..Default::default()
+                    };
+                    let _ = ImmSetCompositionWindow(context, &form);
+                }
+                let _ = ImmReleaseContext(window, context);
+                None
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                with(|app| app.set_focus(message == WM_SETFOCUS));
+                Some(0)
+            }
+            WM_TIMER => {
+                with(|app| match w.0 {
+                    app::BLINK => app.blink(),
+                    app::KEEP => app.keep(),
+                    _ => {
+                        let mut at = POINT::default();
+                        let _ = GetCursorPos(&mut at);
+                        let _ = ScreenToClient(window, &mut at);
+                        app.mouse_drag(at.x, at.y);
+                    }
+                });
+                Some(0)
+            }
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => with(|app| app.paint()).map(|_| 0),
+            WM_PRINTCLIENT => {
+                with(|app| {
+                    app.paint();
+                    app.print(HDC(w.0 as _));
+                });
+                Some(0)
+            }
+            WM_SIZE => {
+                if w.0 as u32 == SIZE_MINIMIZED {
+                    with(|app| app.minimized());
+                } else {
+                    with(|app| app.resize(low(l.0), high(l.0)));
+                }
+                Some(0)
+            }
+            WM_GETMINMAXINFO => {
+                let size = |size: u32| (size * GetDpiForWindow(window) / 96) as i32;
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: size(360),
+                    y: size(200),
+                };
+                Some(0)
+            }
+            WM_DPICHANGED => {
+                with(|app| app.rescale(w.0 as u32 & 0xFFFF));
+                let r = *(l.0 as *const RECT);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+                Some(0)
+            }
+            WM_SETTINGCHANGE if l.0 != 0 && PCWSTR(l.0 as _).as_wide() == w!("ImmersiveColorSet").as_wide() => {
+                with(|app| app.theme_changed());
+                None
+            }
+            WM_DROPFILES => {
+                let drop = HDROP(w.0 as _);
+                for n in 0..DragQueryFileW(drop, u32::MAX, None) {
+                    let mut name = vec![0; DragQueryFileW(drop, n, None) as usize + 1];
+                    let length = DragQueryFileW(drop, n, Some(&mut name)) as usize;
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(&name[..length]));
+                    with(|app| app.open(&path));
+                }
+                DragFinish(drop);
+                Some(0)
+            }
+            WM_COPYDATA => {
+                let data = &*(l.0 as *const COPYDATASTRUCT);
+                if data.dwData == 1 && data.cbData > 0 {
+                    let text = std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2);
+                    for path in text.split(|unit| *unit == 0).filter(|path| !path.is_empty()) {
+                        let path = std::ffi::OsString::from_wide(path);
+                        with(|app| app.open(Path::new(&path)));
+                    }
+                }
+                if IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(window);
+                Some(1)
+            }
+            app::NOTICE => {
+                for text in with(|app| std::mem::take(&mut app.notices)).unwrap_or_default() {
+                    system::message(window, &text, MB_OK);
+                }
+                Some(0)
+            }
+            WM_CLOSE => {
+                // Closing never asks about unsaved text, unless it could not be kept.
+                if let Some(Err(error)) = with(|app| app.keep_now()) {
+                    let question = format!(
+                        "The unsaved text could not be kept for the next time.\n\n{error}\n\nClose and lose it?"
+                    );
+                    if !system::message(window, &question, MB_YESNO | MB_DEFBUTTON2) {
+                        return Some(0);
+                    }
+                }
+                let _ = DestroyWindow(window);
+                Some(0)
+            }
+            WM_ENDSESSION if w.0 != 0 => {
+                with(|app| app.keep_now());
+                Some(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+const MK_SHIFT_BIT: u32 = 4;

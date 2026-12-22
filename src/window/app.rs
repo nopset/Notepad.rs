@@ -1,0 +1,1581 @@
+//! The state of the window: tabs, caret, mouse, and what must be drawn again after each action.
+//!
+//! Nothing here may show a dialog: while one is open Windows keeps sending messages to the window,
+//! and they need the state. Dialogs are in `mod.rs` and `files.rs`, which hold it only in between.
+
+use super::{
+    page::{Page, View},
+    paint::{self, Canvas, DARK, LIGHT, Surface, Theme, rect},
+    system::{self, Row},
+};
+use notepad_rs::{
+    document::{Change, Document, Kind, Selection},
+    format::{self, Decoded},
+    session::{self, Saver, Session, Store},
+};
+use ropey::Rope;
+use std::{
+    fs, io,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+    time::UNIX_EPOCH,
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{DirectWrite::*, Gdi::*},
+        UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::*,
+};
+
+pub const BLINK: usize = 1;
+pub const KEEP: usize = 2;
+pub const DRAG: usize = 3;
+/// Posted to show the messages in `notices`.
+pub const NOTICE: u32 = WM_APP;
+
+const CLOSED: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Command {
+    New = 100,
+    Open,
+    Save,
+    SaveAs,
+    CloseTab,
+    Reopen,
+    NextTab,
+    PreviousTab,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+    Exit,
+}
+
+impl Command {
+    pub fn from_id(id: u16) -> Option<Self> {
+        use Command::*;
+        let all = [
+            New,
+            Open,
+            Save,
+            SaveAs,
+            CloseTab,
+            Reopen,
+            NextTab,
+            PreviousTab,
+            Undo,
+            Redo,
+            Cut,
+            Copy,
+            Paste,
+            Delete,
+            SelectAll,
+            Exit,
+        ];
+        all.into_iter().find(|command| *command as u16 == id)
+    }
+}
+
+/// The parts of the window that react to the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    None,
+    Menu,
+    Tab(usize),
+    CloseTab(usize),
+    Add,
+    Caption,
+    Minimize,
+    Maximize,
+    Close,
+    Scrollbar,
+    Text,
+}
+
+enum Drag {
+    None,
+    /// Selecting by characters (1), words (2) or lines (3), from what was first clicked.
+    Text(u32, Range<usize>),
+    /// Holding the scrollbar this far below the top of its thumb.
+    Scroll(i32),
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub stamp: Option<u64>,
+    /// None until the tab is shown for the first time.
+    pub doc: Option<Document>,
+    /// How the tab was in the last session, until it is shown.
+    record: session::Tab,
+    view: View,
+    /// The revision that is already kept on the disk.
+    kept: Option<u64>,
+}
+
+impl Tab {
+    fn from_record(record: session::Tab) -> Self {
+        Self {
+            id: record.id,
+            name: record.name.clone(),
+            path: record.path.as_ref().map(PathBuf::from),
+            stamp: record.stamp,
+            doc: None,
+            view: View {
+                top: (record.top, 0),
+                ..View::default()
+            },
+            record,
+            kept: None,
+        }
+    }
+
+    /// An empty note without a file has nothing to keep.
+    pub fn is_unsaved(&self) -> bool {
+        match &self.doc {
+            Some(doc) => doc.is_modified() && !(doc.is_empty() && self.path.is_none()),
+            None => self.record.unsaved,
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.path.is_none() && !self.is_unsaved()
+    }
+
+    fn record(&self) -> session::Tab {
+        let Some(doc) = &self.doc else {
+            return self.record.clone();
+        };
+        session::Tab {
+            id: self.id,
+            name: self.name.clone(),
+            path: self.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            unsaved: self.is_unsaved(),
+            encoding: doc.encoding,
+            line_ending: doc.line_ending,
+            anchor: doc.selection().anchor,
+            caret: doc.selection().head,
+            top: self.view.top.0,
+            stamp: self.stamp,
+        }
+    }
+}
+
+struct Closed {
+    tab: session::Tab,
+    text: Option<Rope>,
+    kept: bool,
+}
+
+pub struct App {
+    pub window: HWND,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub notices: Vec<String>,
+    closed: Vec<Closed>,
+    next_id: u64,
+    store: Store,
+    saver: Saver,
+    answers: Vec<Receiver<io::Result<()>>>,
+    keeping: bool,
+
+    write: IDWriteFactory,
+    surface: Surface,
+    page: Page,
+    label: IDWriteTextFormat,
+    status: IDWriteTextFormat,
+    theme: &'static Theme,
+    scale: f32,
+    width: i32,
+    height: i32,
+
+    focused: bool,
+    caret_on: bool,
+    blinks: u32,
+    caret: Option<RECT>,
+    /// The first half of a character that Windows sends in two messages.
+    half: Option<u16>,
+
+    hover: Part,
+    pressed: Part,
+    drag: Drag,
+    clicks: (u32, i32, POINT),
+    wheel: i32,
+}
+
+struct Fonts {
+    page: Page,
+    label: IDWriteTextFormat,
+    status: IDWriteTextFormat,
+}
+
+fn fonts(write: &IDWriteFactory, scale: f32) -> Result<Fonts> {
+    let row = (23.0 * scale).round();
+    Ok(Fonts {
+        page: Page::new(
+            write.clone(),
+            paint::text_format(write, 15.0 * scale, row as i32)?,
+            row as i32,
+        ),
+        label: paint::label_format(write, 13.0 * scale, false)?,
+        status: paint::label_format(write, 12.0 * scale, true)?,
+    })
+}
+
+impl App {
+    pub fn new(window: HWND, folder: PathBuf, session: Session) -> Result<Self> {
+        let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let Fonts { page, label, status } = fonts(&write, scale)?;
+        let dark = system::is_dark();
+        system::set_dark(window, dark);
+        let ids = session.tabs.iter().chain(&session.closed).map(|tab| tab.id);
+        let mut app = Self {
+            window,
+            next_id: ids.max().unwrap_or(0) + 1,
+            active: 0,
+            notices: Vec::new(),
+            tabs: session.tabs.into_iter().map(Tab::from_record).collect(),
+            closed: session
+                .closed
+                .into_iter()
+                .map(|tab| Closed {
+                    tab,
+                    text: None,
+                    kept: true,
+                })
+                .collect(),
+            store: Store::new(folder.clone()),
+            saver: Saver::new(Store::new(folder)),
+            answers: Vec::new(),
+            keeping: false,
+            write,
+            surface: Surface::new(window)?,
+            page,
+            label,
+            status,
+            theme: if dark { &DARK } else { &LIGHT },
+            scale,
+            width: 0,
+            height: 0,
+            focused: false,
+            caret_on: true,
+            blinks: 0,
+            caret: None,
+            half: None,
+            hover: Part::None,
+            pressed: Part::None,
+            drag: Drag::None,
+            clicks: (0, 0, POINT::default()),
+            wheel: 0,
+        };
+        if app.tabs.is_empty() {
+            app.add_blank();
+        }
+        app.activate(session.active);
+        Ok(app)
+    }
+
+    fn px(&self, size: i32) -> i32 {
+        (size as f32 * self.scale).round() as i32
+    }
+
+    // Places
+
+    pub fn bar_height(&self) -> i32 {
+        self.px(40)
+    }
+
+    fn text_area(&self) -> RECT {
+        rect(
+            self.px(20),
+            self.bar_height() + self.px(10),
+            self.width - self.px(20),
+            self.height - self.px(26),
+        )
+    }
+
+    fn scrollbar(&self) -> RECT {
+        rect(self.width - self.px(12), self.bar_height(), self.width, self.height)
+    }
+
+    fn status_area(&self) -> RECT {
+        rect(0, self.height - self.px(26), self.width - self.px(12), self.height)
+    }
+
+    fn buttons(&self) -> i32 {
+        self.width - 3 * self.px(46)
+    }
+
+    /// Left edge and width of the first tab, and where tabs end.
+    fn tab_places(&self) -> (i32, i32, i32) {
+        let left = self.px(48);
+        let end = self.buttons() - self.px(42) - self.px(24);
+        let count = self.tabs.len() as i32;
+        let width = ((end - left) / count).clamp(self.px(80), self.px(170));
+        // When they do not fit, the active one stays in view.
+        let past = (self.active as i32 + 1) * width - (end - left).max(width);
+        (left - past.max(0), width, end)
+    }
+
+    fn tab_area(&self, tab: usize) -> RECT {
+        let (first, width, _) = self.tab_places();
+        let left = first + tab as i32 * width;
+        rect(left, self.px(7), left + width, self.bar_height())
+    }
+
+    fn close_area(&self, tab: usize) -> RECT {
+        let area = self.tab_area(tab);
+        let (size, right) = (self.px(24), area.right - self.px(5));
+        let top = (area.top + area.bottom - size) / 2;
+        rect(right - size, top, right, top + size)
+    }
+
+    fn add_area(&self) -> RECT {
+        let (first, width, end) = self.tab_places();
+        let left = (first + self.tabs.len() as i32 * width).min(end);
+        rect(left, 0, left + self.px(42), self.bar_height())
+    }
+
+    pub fn part_at(&self, x: i32, y: i32) -> Part {
+        let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return Part::None;
+        }
+        if y >= self.bar_height() {
+            let bar = inside(self.scrollbar()) && self.thumb().is_some();
+            return if bar { Part::Scrollbar } else { Part::Text };
+        }
+        if x < self.px(42) {
+            return Part::Menu;
+        }
+        if x >= self.buttons() {
+            return [Part::Minimize, Part::Maximize, Part::Close][((x - self.buttons()) / self.px(46)).min(2) as usize];
+        }
+        if inside(self.add_area()) {
+            return Part::Add;
+        }
+        if x >= self.px(48) && x < self.tab_places().2 {
+            for tab in 0..self.tabs.len() {
+                if inside(self.close_area(tab)) {
+                    return Part::CloseTab(tab);
+                }
+                if inside(self.tab_area(tab)) {
+                    return Part::Tab(tab);
+                }
+            }
+        }
+        Part::Caption
+    }
+
+    // Drawing again
+
+    fn redraw(&self, area: RECT) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.window), Some(&area), false);
+        }
+    }
+
+    pub fn redraw_all(&self) {
+        self.redraw(rect(0, 0, self.width, self.height));
+    }
+
+    pub fn redraw_bar(&self) {
+        self.redraw(rect(0, 0, self.width, self.bar_height()));
+    }
+
+    fn redraw_page(&self) {
+        self.redraw(rect(0, self.bar_height(), self.width, self.height));
+    }
+
+    /// Rows of the page, from one side of the window to the scrollbar.
+    fn redraw_rows(&self, top: i32, bottom: i32) {
+        let area = self.text_area();
+        let (top, bottom) = ((area.top + top).max(area.top), (area.top + bottom).min(area.bottom));
+        if top < bottom {
+            self.redraw(rect(0, top, self.scrollbar().left, bottom));
+        }
+    }
+
+    pub fn doc(&self) -> &Document {
+        self.tabs[self.active].doc.as_ref().expect("the active tab is loaded")
+    }
+
+    /// The parts that are borrowed together to work on the active tab.
+    fn parts(&mut self) -> (&mut Document, &mut View, &mut Page) {
+        let tab = &mut self.tabs[self.active];
+        (
+            tab.doc.as_mut().expect("the active tab is loaded"),
+            &mut tab.view,
+            &mut self.page,
+        )
+    }
+
+    pub fn resize(&mut self, width: i32, height: i32) {
+        (self.width, self.height) = (width, height);
+        let area = self.text_area();
+        self.page.resize(area.right - area.left, area.bottom - area.top);
+        let (doc, view, page) = self.parts();
+        page.settle(doc, view);
+        if self.surface.resize(width, height) {
+            self.redraw_all();
+        }
+        self.place_caret();
+    }
+
+    pub fn minimized(&mut self) {
+        self.surface.release();
+        self.width = 0;
+    }
+
+    pub fn rescale(&mut self, dpi: u32) {
+        self.scale = dpi as f32 / 96.0;
+        if let Ok(Fonts { page, label, status }) = fonts(&self.write, self.scale) {
+            (self.page, self.label, self.status) = (page, label, status);
+        }
+        let (width, height) = (self.width, self.height);
+        self.resize(width, height);
+        self.set_focus(self.focused);
+        self.redraw_all();
+    }
+
+    pub fn theme_changed(&mut self) {
+        let dark = system::is_dark();
+        system::set_dark(self.window, dark);
+        self.theme = if dark { &DARK } else { &LIGHT };
+        self.redraw_all();
+    }
+
+    pub fn print(&self, dc: HDC) {
+        self.surface.print(dc);
+    }
+
+    /// Draws the parts of the window that Windows has marked, each by itself.
+    pub fn paint(&mut self) {
+        let mut parts = Vec::new();
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            GetUpdateRgn(self.window, region, false);
+            let size = GetRegionData(region, 0, None);
+            let mut data = vec![0u64; (size as usize).div_ceil(8)];
+            if size > 0 && GetRegionData(region, size, Some(data.as_mut_ptr().cast())) == size {
+                let header = &*data.as_ptr().cast::<RGNDATAHEADER>();
+                let first = data.as_ptr().cast::<u8>().add(header.dwSize as usize).cast::<RECT>();
+                parts.extend_from_slice(std::slice::from_raw_parts(first, header.nCount as usize));
+            }
+            let _ = DeleteObject(region.into());
+            let _ = ValidateRect(Some(self.window), None);
+        }
+        for part in parts {
+            let part = rect(
+                part.left.max(0),
+                part.top.max(0),
+                part.right.min(self.width),
+                part.bottom.min(self.height),
+            );
+            if part.left < part.right && part.top < part.bottom {
+                self.draw(part);
+            }
+        }
+    }
+
+    fn draw(&mut self, part: RECT) {
+        let area = self.text_area();
+        let (doc, view, page) = self.parts();
+        let shown = if part.bottom > area.top && part.top < area.bottom {
+            page.shown(doc, view)
+        } else {
+            Vec::new()
+        };
+        let theme = self.theme;
+        let (doc, selected) = (self.doc(), self.doc().selection().range());
+        self.surface.draw(part, |canvas| {
+            canvas.fill(part, theme.paper);
+            for (_, y, piece) in shown {
+                let y = area.top + y;
+                if y >= part.bottom || y + piece.height <= part.top {
+                    continue;
+                }
+                let (start, end) = (piece.start(), piece.start() + piece.len);
+                let (from, to) = (selected.start.max(start), selected.end.min(end));
+                if from < to {
+                    for spot in piece.areas(from - start, to - start) {
+                        let (left, top) = (area.left as f32 + spot.left, y + spot.top.round() as i32);
+                        let right = (left + spot.width).ceil() as i32;
+                        canvas.fill(rect(left as i32, top, right, top + self.page.row), theme.selection);
+                    }
+                }
+                // A selected line ending shows as a small mark, also in an empty line.
+                if selected.start <= end && selected.end > end && doc.line_end(doc.line_of(start)) == end {
+                    let at = piece.areas(piece.len, piece.len);
+                    let (x, top) = at.first().map_or((0.0, 0.0), |spot| (spot.left, spot.top));
+                    let (left, top) = (area.left + x as i32, y + top.round() as i32);
+                    canvas.fill(rect(left, top, left + self.px(6), top + self.page.row), theme.selection);
+                }
+                canvas.layout(area.left, y, &piece.layout, theme.ink);
+            }
+            if let Some(caret) = self.caret.filter(|_| self.caret_on && self.focused) {
+                canvas.fill(caret, theme.rust);
+            }
+            // Rows that are half in view do not go over the rest of the window.
+            if part.top < area.top {
+                canvas.fill(rect(0, self.bar_height(), self.width, area.top), theme.paper);
+                self.draw_bar(canvas);
+            }
+            if part.bottom > area.bottom {
+                self.draw_status(canvas);
+            }
+            if part.right > self.scrollbar().left {
+                self.draw_scrollbar(canvas);
+            }
+        });
+    }
+
+    fn draw_status(&self, canvas: &Canvas) {
+        let area = self.status_area();
+        canvas.fill(rect(0, area.top, self.width, area.bottom), self.theme.paper);
+        let doc = self.doc();
+        let line = doc.line_of(doc.selection().head);
+        let column = doc.selection().head - doc.line_start(line);
+        let text = format!("Ln {}, Col {}", line + 1, column + 1);
+        canvas.text(
+            rect(0, area.top, area.right - self.px(8), area.bottom),
+            &text,
+            &self.status,
+            self.theme.soft,
+        );
+    }
+
+    fn draw_scrollbar(&self, canvas: &Canvas) {
+        canvas.fill(self.scrollbar(), self.theme.paper);
+        if let Some(thumb) = self.thumb() {
+            let held = self.hover == Part::Scrollbar || matches!(self.drag, Drag::Scroll(_));
+            let color = if held { self.theme.soft } else { self.theme.hover };
+            canvas.fill_round(thumb, self.px(3) as f32, color);
+        }
+    }
+
+    fn draw_bar(&self, canvas: &Canvas) {
+        let theme = self.theme;
+        let (height, line) = (self.bar_height(), self.scale * 1.1);
+        let unit = |size: f32| size * self.scale;
+        canvas.fill(rect(0, 0, self.width, height), theme.bar);
+        for (n, tab) in self.tabs.iter().enumerate() {
+            let area = self.tab_area(n);
+            let (active, over) = (
+                n == self.active,
+                matches!(self.hover, Part::Tab(t) | Part::CloseTab(t) if t == n),
+            );
+            if active || over {
+                // The lower corners are below the bar.
+                let shape = rect(area.left, area.top, area.right, area.bottom + self.px(8));
+                canvas.fill_round(shape, unit(7.0), if active { theme.paper } else { theme.hover });
+            }
+            let close = self.close_area(n);
+            let name = rect(area.left + self.px(12), area.top, close.left - self.px(2), area.bottom);
+            canvas.text(
+                name,
+                &tab.name,
+                &self.label,
+                if active { theme.ink } else { theme.soft },
+            );
+            let (x, y) = (
+                (close.left + close.right) as f32 / 2.0,
+                (close.top + close.bottom) as f32 / 2.0,
+            );
+            if self.hover == Part::CloseTab(n) {
+                canvas.fill_round(close, unit(5.0), if active { theme.hover } else { theme.bar });
+            }
+            if tab.is_unsaved() && self.hover != Part::CloseTab(n) {
+                canvas.dot(x, y, unit(3.5), theme.rust);
+            } else {
+                self.draw_cross(canvas, x, y, unit(3.5), theme.soft);
+            }
+        }
+        // Tabs that do not fit end behind the buttons.
+        let add = self.add_area();
+        canvas.fill(rect(0, 0, self.px(48), height), theme.bar);
+        canvas.fill(rect(add.left, 0, self.width, height), theme.bar);
+
+        let button = |part: Part, area: RECT, color: u32| {
+            if self.hover == part {
+                canvas.fill(area, color);
+            }
+            (
+                (area.left + area.right) as f32 / 2.0,
+                (area.top + area.bottom) as f32 / 2.0,
+            )
+        };
+        let (x, y) = button(Part::Menu, rect(0, 0, self.px(42), height), theme.hover);
+        for row in [-3.5, 0.0, 3.5] {
+            canvas.line(
+                (x - unit(6.0), y + unit(row)),
+                (x + unit(6.0), y + unit(row)),
+                line,
+                theme.ink,
+            );
+        }
+        let (x, y) = button(Part::Add, add, theme.hover);
+        canvas.line((x - unit(5.0), y), (x + unit(5.0), y), line, theme.ink);
+        canvas.line((x, y - unit(5.0)), (x, y + unit(5.0)), line, theme.ink);
+
+        let place = |n: i32| {
+            let left = self.buttons() + n * self.px(46);
+            rect(left, 0, if n == 2 { self.width } else { left + self.px(46) }, height)
+        };
+        let (x, y) = button(Part::Minimize, place(0), theme.hover);
+        canvas.line((x - unit(5.0), y), (x + unit(5.0), y), line, theme.ink);
+        let (x, y) = button(Part::Maximize, place(1), theme.hover);
+        let square = |dx: f32, dy: f32, size: f32| {
+            let (left, top) = ((x + unit(dx)) as i32, (y + unit(dy)) as i32);
+            rect(left, top, left + unit(size) as i32, top + unit(size) as i32)
+        };
+        if unsafe { IsZoomed(self.window) }.as_bool() {
+            canvas.outline(square(-2.5, -5.0, 8.0), unit(1.5), line, theme.ink);
+            let back = if self.hover == Part::Maximize {
+                theme.hover
+            } else {
+                theme.bar
+            };
+            canvas.fill(square(-5.0, -2.5, 8.0), back);
+            canvas.outline(square(-5.0, -2.5, 8.0), unit(1.5), line, theme.ink);
+        } else {
+            canvas.outline(square(-5.0, -5.0, 10.0), unit(1.5), line, theme.ink);
+        }
+        let (x, y) = button(Part::Close, place(2), 0xC42B1C);
+        self.draw_cross(
+            canvas,
+            x,
+            y,
+            unit(5.0),
+            if self.hover == Part::Close { 0xFFFFFF } else { theme.ink },
+        );
+    }
+
+    fn draw_cross(&self, canvas: &Canvas, x: f32, y: f32, size: f32, color: u32) {
+        canvas.line((x - size, y - size), (x + size, y + size), self.scale * 1.1, color);
+        canvas.line((x + size, y - size), (x - size, y + size), self.scale * 1.1, color);
+    }
+
+    // Scrolling
+
+    /// The scrollbar counts lines and not rows: counting rows would need the layout of all text.
+    fn thumb(&self) -> Option<RECT> {
+        let view = &self.tabs[self.active].view;
+        let lines = self.doc().lines() as f64;
+        let fit = f64::from(self.page.height / self.page.row);
+        let below = lines - view.top.0 as f64;
+        if view.top == (0, 0) && view.offset == 0 && lines <= fit && self.doc().len() < 2000 {
+            return None;
+        }
+        let area = self.scrollbar();
+        let (top, height) = (area.top + self.px(4), area.bottom - area.top - self.px(8));
+        let size = ((f64::from(height) * fit / (lines + fit)) as i32)
+            .max(self.px(28))
+            .min(height);
+        let last = (lines - fit).max(1.0);
+        let place = if below <= 0.0 {
+            1.0
+        } else {
+            (view.top.0 as f64 / last).min(1.0)
+        };
+        let top = top + (f64::from(height - size) * place) as i32;
+        Some(rect(area.left + self.px(3), top, area.right - self.px(3), top + size))
+    }
+
+    fn drag_thumb(&mut self, y: i32, grab: i32) {
+        let Some(thumb) = self.thumb() else { return };
+        let area = self.scrollbar();
+        let room = (area.bottom - area.top - self.px(8) - (thumb.bottom - thumb.top)).max(1);
+        let place = f64::from(y - grab - area.top - self.px(4)) / f64::from(room);
+        let last = self.doc().lines() as f64 - f64::from(self.page.height / self.page.row);
+        let line = (place.clamp(0.0, 1.0) * last.max(0.0)).round() as usize;
+        let (doc, view, page) = self.parts();
+        (view.top, view.offset) = ((line, 0), 0);
+        page.settle(doc, view);
+        self.redraw_page();
+        self.place_caret();
+    }
+
+    pub fn scroll(&mut self, by: i32) {
+        let (doc, view, page) = self.parts();
+        let moved = page.scroll(doc, view, by);
+        self.scrolled(moved);
+        self.place_caret();
+    }
+
+    /// Moves what is already drawn, so that only the rows that came into view are drawn.
+    fn scrolled(&mut self, by: i32) {
+        if by == 0 {
+            return;
+        }
+        let area = self.text_area();
+        let height = area.bottom - area.top;
+        let waiting = unsafe { GetUpdateRect(self.window, None, false) }.as_bool();
+        if by.abs() >= height || waiting {
+            self.redraw_page();
+            return;
+        }
+        self.surface
+            .shift(rect(0, area.top, self.scrollbar().left, area.bottom), by);
+        if let Some(caret) = &mut self.caret {
+            caret.top -= by;
+            caret.bottom -= by;
+        }
+        if by > 0 {
+            self.redraw_rows(height - by, height);
+        } else {
+            self.redraw_rows(0, -by);
+        }
+        self.redraw(self.scrollbar());
+    }
+
+    pub fn wheel(&mut self, delta: i32) {
+        let mut lines = 3u32;
+        unsafe {
+            let place = Some((&raw mut lines).cast());
+            let _ = SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                place,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        // Some wheels and touchpads send small parts of a step.
+        let step = if lines == u32::MAX {
+            self.page.height
+        } else {
+            lines as i32 * self.page.row
+        };
+        self.wheel -= delta * step;
+        let by = self.wheel / 120;
+        self.wheel -= by * 120;
+        self.scroll(by);
+    }
+
+    // The caret
+
+    /// Draws the caret where it is now, and tells Windows, which puts there the window of input
+    /// methods and the emoji panel.
+    fn place_caret(&mut self) {
+        let area = self.text_area();
+        let (width, inset) = (self.px(2).max(1), self.px(2));
+        let (doc, view, page) = self.parts();
+        let row = page.row;
+        let place = page
+            .caret(doc, view)
+            .filter(|(_, y)| *y > -row && *y < area.bottom - area.top);
+        let caret = place.map(|(x, y)| {
+            let (left, top) = (area.left + x - width / 2, area.top + y);
+            rect(left, top + inset, left + width, top + row - inset)
+        });
+        if caret != self.caret {
+            for area in [self.caret, caret].into_iter().flatten() {
+                self.redraw(area);
+            }
+            self.caret = caret;
+        }
+        if let Some(caret) = caret.filter(|_| self.focused) {
+            unsafe {
+                let _ = SetCaretPos(caret.left, caret.top);
+            }
+        }
+    }
+
+    pub fn caret_point(&self) -> Option<POINT> {
+        self.caret.map(|caret| POINT {
+            x: caret.left,
+            y: caret.top,
+        })
+    }
+
+    pub fn set_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        unsafe {
+            if focused {
+                let _ = CreateCaret(self.window, None, 1, self.page.row);
+            } else {
+                let _ = DestroyCaret();
+                let _ = KillTimer(Some(self.window), BLINK);
+            }
+        }
+        self.wake_caret();
+        self.place_caret();
+    }
+
+    /// Shows the caret and starts to blink from there.
+    fn wake_caret(&mut self) {
+        (self.caret_on, self.blinks) = (true, 0);
+        if let Some(caret) = self.caret {
+            self.redraw(caret);
+        }
+        let time = unsafe { GetCaretBlinkTime() };
+        if self.focused && time != u32::MAX && time != 0 {
+            unsafe {
+                SetTimer(Some(self.window), BLINK, time, None);
+            }
+        }
+    }
+
+    pub fn blink(&mut self) {
+        self.caret_on = !self.caret_on;
+        self.blinks += 1;
+        // After a while without typing it stays on, and the program does nothing at all.
+        if self.blinks >= 20 && self.caret_on {
+            unsafe {
+                let _ = KillTimer(Some(self.window), BLINK);
+            }
+        }
+        if let Some(caret) = self.caret {
+            self.redraw(caret);
+        }
+    }
+
+    // Moving and editing
+
+    /// Draws what changed between two selections, and keeps the caret in view.
+    fn selection_changed(&mut self, before: Selection, reveal: bool) {
+        if reveal {
+            let (doc, view, page) = self.parts();
+            match page.reveal(doc, view) {
+                Some(by) => self.scrolled(by),
+                None => self.redraw_page(),
+            }
+        }
+        let after = self.doc().selection();
+        if before != after && !(before.is_empty() && after.is_empty()) {
+            let (old, new) = (before.range(), after.range());
+            let starts = old.start.min(new.start)..old.start.max(new.start);
+            let ends = old.end.min(new.end)..old.end.max(new.end);
+            // From a caret to a selection, both ends may have moved over the same text.
+            let (doc, view, page) = self.parts();
+            for (_, y, piece) in page.shown(doc, view) {
+                let end = piece.start() + piece.len;
+                let touches = |r: &Range<usize>| !r.is_empty() && r.start <= end && r.end >= piece.start();
+                if touches(&starts) || touches(&ends) {
+                    self.redraw_rows(y, y + piece.height);
+                }
+            }
+        }
+        self.redraw(self.status_area());
+        self.place_caret();
+        self.wake_caret();
+    }
+
+    fn select(&mut self, selection: Selection) {
+        let before = self.doc().selection();
+        self.parts().0.select(selection);
+        self.selection_changed(before, true);
+    }
+
+    /// Moves the caret to `at`, or extends the selection to there.
+    fn go(&mut self, at: usize, extend: bool) {
+        let anchor = if extend { self.doc().selection().anchor } else { at };
+        self.select(Selection { anchor, head: at });
+    }
+
+    /// Runs an edit and draws only the lines that it changed.
+    fn edit(&mut self, edit: impl FnOnce(&mut Document) -> Option<Change>) {
+        let was_unsaved = self.tabs[self.active].is_unsaved();
+        let (doc, view, page) = self.parts();
+        let before = doc.selection();
+        let places = |page: &mut Page, doc: &Document, view: &View| -> Vec<_> {
+            page.shown(doc, view)
+                .iter()
+                .map(|(place, y, piece)| (*place, *y, piece.height))
+                .collect()
+        };
+        let shown = places(page, doc, view);
+        let Some(change) = edit(doc) else { return };
+        (view.column, view.row_end) = (None, false);
+        if change.lines_moved {
+            page.forget_from(change.line);
+        } else {
+            page.forget_line(change.line);
+        }
+        page.settle(doc, view);
+        let now = places(page, doc, view);
+        let same = shown == now && !change.lines_moved;
+        // Everything above the first difference is still right.
+        let top = now
+            .iter()
+            .find(|(place, ..)| place.0 >= change.line)
+            .map(|(_, y, _)| *y);
+        let bottom = now
+            .iter()
+            .rfind(|(place, ..)| place.0 <= change.line)
+            .map(|(_, y, height)| y + height);
+        if shown.first().map(|p| (p.0, p.1)) != now.first().map(|p| (p.0, p.1)) {
+            self.redraw_page();
+        } else if let (true, Some(top), Some(bottom)) = (same, top, bottom) {
+            self.redraw_rows(top, bottom);
+        } else {
+            self.redraw_rows(top.unwrap_or(0), i32::MAX / 2);
+            self.redraw(self.scrollbar());
+        }
+        if !before.is_empty() && !change.lines_moved && !same {
+            self.redraw_page();
+        }
+        self.selection_changed(before, true);
+        if was_unsaved != self.tabs[self.active].is_unsaved() {
+            self.redraw_bar();
+        }
+        self.keep_soon();
+    }
+
+    pub fn insert(&mut self, text: &str, kind: Kind) {
+        self.edit(|doc| Some(doc.insert(text, kind)));
+    }
+
+    pub fn char(&mut self, unit: u16) {
+        let pair = match (self.half.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.half = Some(unit);
+                return;
+            }
+            (Some(high), 0xDC00..=0xDFFF) => vec![high, unit],
+            _ => vec![unit],
+        };
+        match String::from_utf16_lossy(&pair).as_str() {
+            "\r" => self.insert("\n", Kind::Other),
+            "\t" => self.insert("\t", Kind::Typing),
+            text if text.chars().all(|c| !c.is_control()) => self.insert(text, Kind::Typing),
+            _ => {}
+        }
+    }
+
+    /// Movement and deletion. False when the key is not one of these.
+    pub fn key(&mut self, key: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        let selection = self.doc().selection();
+        let (at, range) = (selection.head, selection.range());
+        // Left and right leave a selection by its side.
+        let leave = !shift && !ctrl && !selection.is_empty();
+        let rows = (self.page.height / self.page.row - 1).max(1);
+        let (doc, view, page) = self.parts();
+        let column = view.column;
+        let mut keep_column = false;
+        let row_end = std::mem::take(&mut view.row_end);
+        let to = match key {
+            VK_LEFT if leave => range.start,
+            VK_RIGHT if leave => range.end,
+            VK_LEFT if ctrl => doc.previous_word(at),
+            VK_RIGHT if ctrl => doc.next_word(at),
+            VK_LEFT => doc.previous(at),
+            VK_RIGHT => doc.next(at),
+            VK_HOME if ctrl => 0,
+            VK_END if ctrl => doc.len(),
+            VK_UP | VK_DOWN if ctrl => {
+                view.row_end = row_end;
+                let row = page.row;
+                self.scroll(if key == VK_UP { -row } else { row });
+                return true;
+            }
+            VK_HOME | VK_END => {
+                view.row_end = row_end;
+                page.row_edge(doc, view, key == VK_END)
+            }
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                (view.row_end, keep_column) = (row_end, true);
+                let step = match key {
+                    VK_UP => -1,
+                    VK_DOWN => 1,
+                    VK_PRIOR => -rows,
+                    _ => rows,
+                };
+                page.vertical(doc, view, step)
+            }
+            VK_BACK | VK_DELETE => {
+                let to = match (key, ctrl) {
+                    (VK_BACK, false) => doc.previous(at),
+                    (VK_BACK, true) => doc.previous_word(at),
+                    (_, false) => doc.next(at),
+                    (_, true) => doc.next_word(at),
+                };
+                self.edit(|doc| doc.delete_to(to));
+                return true;
+            }
+            _ => {
+                view.row_end = row_end;
+                return false;
+            }
+        };
+        if !keep_column {
+            view.column = None;
+        } else if view.column.is_none() {
+            view.column = column;
+        }
+        self.go(to, shift);
+        true
+    }
+
+    /// Commands that need no dialog.
+    pub fn command(&mut self, command: Command) {
+        match command {
+            Command::New => {
+                self.add_blank();
+                self.activate(self.tabs.len() - 1);
+            }
+            Command::CloseTab => self.close(self.active),
+            Command::Reopen => self.reopen(),
+            Command::NextTab => self.activate((self.active + 1) % self.tabs.len()),
+            Command::PreviousTab => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
+            Command::Undo => self.edit(Document::undo),
+            Command::Redo => self.edit(Document::redo),
+            Command::Cut | Command::Copy => {
+                let text = self.doc().selected_text();
+                if !text.is_empty() && system::copy(self.window, &text) && command == Command::Cut {
+                    self.edit(|doc| doc.delete_to(0));
+                }
+            }
+            Command::Paste => {
+                if let Some(text) = system::paste(self.window).filter(|text| !text.is_empty()) {
+                    self.insert(&text, Kind::Other);
+                }
+            }
+            Command::Delete => {
+                self.key(VK_DELETE, false, false);
+            }
+            Command::SelectAll => {
+                let before = self.doc().selection();
+                let head = self.doc().len();
+                self.parts().0.select(Selection { anchor: 0, head });
+                self.selection_changed(before, false);
+            }
+            Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
+        }
+    }
+
+    pub fn main_menu(&self) -> Vec<Row> {
+        let row = |name, keys, command| Some((name, keys, command, true));
+        vec![
+            row("New", "Ctrl+N", Command::New),
+            row("Open…", "Ctrl+O", Command::Open),
+            row("Save", "Ctrl+S", Command::Save),
+            row("Save as…", "Ctrl+Shift+S", Command::SaveAs),
+            None,
+            row("Close tab", "Ctrl+W", Command::CloseTab),
+            Some((
+                "Reopen closed tab",
+                "Ctrl+Shift+T",
+                Command::Reopen,
+                !self.closed.is_empty(),
+            )),
+            None,
+            row("Exit", "Alt+F4", Command::Exit),
+        ]
+    }
+
+    pub fn text_menu(&self) -> Vec<Row> {
+        let selected = !self.doc().selection().is_empty();
+        vec![
+            Some(("Undo", "Ctrl+Z", Command::Undo, true)),
+            Some(("Redo", "Ctrl+Y", Command::Redo, true)),
+            None,
+            Some(("Cut", "Ctrl+X", Command::Cut, selected)),
+            Some(("Copy", "Ctrl+C", Command::Copy, selected)),
+            Some(("Paste", "Ctrl+V", Command::Paste, true)),
+            Some(("Delete", "Del", Command::Delete, selected)),
+            None,
+            Some(("Select all", "Ctrl+A", Command::SelectAll, true)),
+        ]
+    }
+
+    // The mouse
+
+    fn position(&mut self, x: i32, y: i32) -> (usize, bool) {
+        let area = self.text_area();
+        let (doc, view, page) = self.parts();
+        page.position(doc, view, (x - area.left) as f32, y - area.top)
+    }
+
+    pub fn hover(&mut self, part: Part) {
+        if self.hover != part {
+            let bars = [self.hover, part].contains(&Part::Scrollbar);
+            self.hover = part;
+            self.redraw_bar();
+            if bars {
+                self.redraw(self.scrollbar());
+            }
+        }
+    }
+
+    /// Remembers what was pressed. The same part must be released for it to act.
+    pub fn press(&mut self, part: Part) {
+        self.pressed = part;
+    }
+
+    pub fn release(&mut self, part: Part) -> bool {
+        std::mem::replace(&mut self.pressed, Part::None) == part && part != Part::None
+    }
+
+    pub fn mouse_down(&mut self, x: i32, y: i32, shift: bool, time: i32) {
+        let part = self.part_at(x, y);
+        self.press(part);
+        match part {
+            Part::Tab(tab) => self.activate(tab),
+            Part::Scrollbar => {
+                let Some(thumb) = self.thumb() else { return };
+                let inside = y >= thumb.top && y < thumb.bottom;
+                let grab = if inside {
+                    y - thumb.top
+                } else {
+                    (thumb.bottom - thumb.top) / 2
+                };
+                self.drag = Drag::Scroll(grab);
+                self.drag_thumb(y, grab);
+            }
+            Part::Text => {
+                let (count, last, place) = self.clicks;
+                let near = (x - place.x).abs() <= self.px(4) && (y - place.y).abs() <= self.px(4);
+                let soon = time.wrapping_sub(last) <= unsafe { GetDoubleClickTime() } as i32;
+                let count = if near && soon && count > 0 { count % 3 + 1 } else { 1 };
+                self.clicks = (count, time, POINT { x, y });
+                let (at, row_end) = self.position(x, y);
+                let (doc, view, _) = self.parts();
+                (view.row_end, view.column) = (row_end, None);
+                if shift && count == 1 {
+                    let anchor = doc.selection().anchor;
+                    self.drag = Drag::Text(1, anchor..anchor);
+                    self.go(at, true);
+                    return;
+                }
+                let first = unit_at(doc, at, count);
+                self.drag = Drag::Text(count, first.clone());
+                self.select(Selection {
+                    anchor: first.start,
+                    head: first.end,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The other button selects nothing new when it is over the selection.
+    pub fn context_click(&mut self, x: i32, y: i32) {
+        let (at, _) = self.position(x, y);
+        let range = self.doc().selection().range();
+        if at < range.start || at > range.end || range.is_empty() {
+            self.go(at, false);
+        }
+    }
+
+    pub fn mouse_drag(&mut self, x: i32, y: i32) {
+        match &self.drag {
+            Drag::Scroll(grab) => self.drag_thumb(y, *grab),
+            Drag::Text(unit, first) => {
+                let (unit, first) = (*unit, first.clone());
+                let area = self.text_area();
+                let past = if y < area.top {
+                    y - area.top
+                } else {
+                    (y - area.bottom).max(0)
+                };
+                if past != 0 {
+                    self.scroll(past.clamp(-self.page.row * 3, self.page.row * 3));
+                }
+                let (at, row_end) = self.position(x, y.clamp(area.top, area.bottom - 1));
+                let (doc, view, _) = self.parts();
+                view.row_end = row_end && unit == 1;
+                let here = unit_at(doc, at, unit);
+                let selection = if here.start < first.start {
+                    Selection {
+                        anchor: first.end,
+                        head: here.start,
+                    }
+                } else {
+                    Selection {
+                        anchor: first.start,
+                        head: here.end.max(first.end),
+                    }
+                };
+                if selection != doc.selection() {
+                    let before = doc.selection();
+                    doc.select(selection);
+                    self.selection_changed(before, false);
+                }
+                // Outside the window it goes on scrolling without the mouse moving.
+                unsafe {
+                    if past != 0 {
+                        SetTimer(Some(self.window), DRAG, 30, None);
+                    } else {
+                        let _ = KillTimer(Some(self.window), DRAG);
+                    }
+                }
+            }
+            Drag::None => {}
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        !matches!(self.drag, Drag::None)
+    }
+
+    pub fn mouse_up(&mut self, x: i32, y: i32) {
+        if self.is_dragging() {
+            self.drag = Drag::None;
+            self.redraw(self.scrollbar());
+            unsafe {
+                let _ = KillTimer(Some(self.window), DRAG);
+            }
+        }
+        let part = self.part_at(x, y);
+        if self.release(part) {
+            match part {
+                Part::CloseTab(tab) => self.close(tab),
+                Part::Add => self.command(Command::New),
+                _ => {}
+            }
+        }
+        let part = self.part_at(x, y);
+        self.hover(part);
+    }
+
+    // Tabs
+
+    fn add(&mut self, name: String, path: Option<PathBuf>, stamp: Option<u64>, doc: Document) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (record, view) = (session::Tab::default(), View::default());
+        self.tabs.push(Tab {
+            id,
+            name,
+            path,
+            stamp,
+            doc: Some(doc),
+            record,
+            view,
+            kept: None,
+        });
+    }
+
+    fn add_blank(&mut self) {
+        let taken = |name: &String| self.tabs.iter().any(|tab| tab.name == *name);
+        let names = (2..).map(|n| format!("Untitled {n}"));
+        let name = std::iter::once("Untitled".to_owned())
+            .chain(names)
+            .find(|name| !taken(name));
+        self.add(
+            name.expect("there is always another number"),
+            None,
+            None,
+            Document::default(),
+        );
+    }
+
+    pub fn tell(&mut self, text: String) {
+        self.notices.push(text);
+        unsafe {
+            let _ = PostMessageW(Some(self.window), NOTICE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Reads the text of a tab from the last session. False when it is not there any more.
+    fn load(&mut self, tab: usize) -> bool {
+        let Tab {
+            doc: None,
+            record,
+            path,
+            ..
+        } = &self.tabs[tab]
+        else {
+            return true;
+        };
+        let kept = record.unsaved.then(|| self.store.text(record.id));
+        let read = match (kept, path) {
+            (Some(Ok(text)), _) => {
+                let file = Decoded {
+                    text,
+                    encoding: record.encoding,
+                    line_ending: record.line_ending,
+                };
+                Ok(Document::unsaved(file))
+            }
+            (Some(Err(error)), _) => Err(error),
+            (None, Some(path)) => fs::read(path).map(|bytes| Document::new(format::decode(&bytes))),
+            (None, None) => Ok(Document::default()),
+        };
+        match read {
+            Ok(mut doc) => {
+                doc.select(Selection {
+                    anchor: record.anchor,
+                    head: record.caret,
+                });
+                let tab = &mut self.tabs[tab];
+                tab.kept = tab.record.unsaved.then(|| doc.revision());
+                if !tab.record.unsaved {
+                    tab.stamp = tab.path.as_deref().and_then(stamp);
+                }
+                tab.doc = Some(doc);
+                true
+            }
+            Err(error) => {
+                let record = record.clone();
+                self.tell(format!(
+                    "{} could not be opened.\n\n{error}",
+                    record.path.as_ref().unwrap_or(&record.name)
+                ));
+                if record.unsaved {
+                    // Its text stays on the disk, and "Reopen closed tab" tries again.
+                    self.closed.push(Closed {
+                        tab: record,
+                        text: None,
+                        kept: true,
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    pub fn activate(&mut self, tab: usize) {
+        let mut tab = tab.min(self.tabs.len() - 1);
+        while !self.load(tab) {
+            self.tabs.remove(tab);
+            if self.tabs.is_empty() {
+                self.add_blank();
+            }
+            tab = tab.min(self.tabs.len() - 1);
+        }
+        self.active = tab;
+        self.page.forget();
+        self.caret = None;
+        let (doc, view, page) = self.parts();
+        page.settle(doc, view);
+        let title = HSTRING::from(format!("{} - notepad.rs", self.tabs[tab].name));
+        unsafe {
+            let _ = SetWindowTextW(self.window, &title);
+        }
+        self.redraw_all();
+        self.place_caret();
+        self.wake_caret();
+        self.keep_soon();
+    }
+
+    pub fn close(&mut self, tab: usize) {
+        let closed = self.tabs.remove(tab);
+        if !closed.is_blank() {
+            let text = closed
+                .doc
+                .as_ref()
+                .filter(|_| closed.is_unsaved())
+                .map(|doc| doc.text().clone());
+            let kept = text.is_none();
+            self.closed.push(Closed {
+                tab: closed.record(),
+                text,
+                kept,
+            });
+            if self.closed.len() > CLOSED {
+                self.closed.remove(0);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.add_blank();
+        }
+        let next = if tab < self.active {
+            self.active - 1
+        } else {
+            self.active
+        };
+        self.activate(next);
+    }
+
+    fn reopen(&mut self) {
+        let Some(Closed { tab, text, .. }) = self.closed.pop() else {
+            return;
+        };
+        let open = tab.path.as_ref().and_then(|path| self.find(Path::new(path)));
+        if let Some(open) = open.filter(|_| !tab.unsaved) {
+            return self.activate(open);
+        }
+        let mut tab = Tab::from_record(tab);
+        if let Some(text) = text {
+            let (encoding, line_ending) = (tab.record.encoding, tab.record.line_ending);
+            let mut doc = Document::unsaved(Decoded {
+                text: text.to_string(),
+                encoding,
+                line_ending,
+            });
+            doc.select(Selection {
+                anchor: tab.record.anchor,
+                head: tab.record.caret,
+            });
+            tab.doc = Some(doc);
+        }
+        self.tabs.push(tab);
+        self.activate(self.tabs.len() - 1);
+    }
+
+    fn find(&self, path: &Path) -> Option<usize> {
+        let same = |other: &PathBuf| other.as_os_str().eq_ignore_ascii_case(path.as_os_str());
+        self.tabs.iter().position(|tab| tab.path.as_ref().is_some_and(same))
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or(path.to_owned());
+        if let Some(tab) = self.find(&path) {
+            return self.activate(tab);
+        }
+        let doc = match fs::read(&path) {
+            Ok(bytes) => Document::new(format::decode(&bytes)),
+            // A name that does not exist yet becomes a file when it is saved.
+            Err(error) if error.kind() == io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {
+                Document::unsaved(Decoded {
+                    text: String::new(),
+                    ..format::decode(b"")
+                })
+            }
+            Err(error) => return self.tell(format!("{} could not be opened.\n\n{error}", path.display())),
+        };
+        let blank = self.tabs[self.active].is_blank().then_some(self.active);
+        self.add(file_name(&path), Some(path.clone()), stamp(&path), doc);
+        let mut tab = self.tabs.len() - 1;
+        if let Some(blank) = blank {
+            // An untouched empty note gives its place to the file.
+            self.tabs.swap_remove(blank);
+            tab = blank;
+        }
+        self.activate(tab);
+    }
+
+    /// After the text of a tab was written to a file.
+    pub fn saved(&mut self, id: u64, path: PathBuf) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        tab.name = file_name(&path);
+        tab.stamp = stamp(&path);
+        tab.path = Some(path);
+        if let Some(doc) = &mut tab.doc {
+            doc.mark_saved();
+        }
+        let title = HSTRING::from(format!("{} - notepad.rs", tab.name));
+        unsafe {
+            let _ = SetWindowTextW(self.window, &title);
+        }
+        self.redraw_bar();
+        self.keep_soon();
+    }
+
+    // Keeping what is not saved
+
+    /// Text is on the disk a second after it is typed, also if the computer turns off.
+    fn keep_soon(&mut self) {
+        if !self.keeping {
+            self.keeping = true;
+            unsafe {
+                SetTimer(Some(self.window), KEEP, 1000, None);
+            }
+        }
+    }
+
+    pub fn keep(&mut self) {
+        self.keeping = false;
+        unsafe {
+            let _ = KillTimer(Some(self.window), KEEP);
+        }
+        let mut failed = false;
+        self.answers.retain(|answer| match answer.try_recv() {
+            Ok(Ok(())) => false,
+            Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                failed = true;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        });
+        if failed {
+            self.send_all_again();
+        }
+        let mut texts = Vec::new();
+        for tab in self.tabs.iter_mut().filter(|tab| tab.is_unsaved()) {
+            if let Some(doc) = tab.doc.as_ref().filter(|doc| tab.kept != Some(doc.revision())) {
+                texts.push((tab.id, doc.text().clone()));
+                tab.kept = Some(doc.revision());
+            }
+        }
+        for closed in self.closed.iter_mut().filter(|closed| !closed.kept) {
+            if let Some(text) = &closed.text {
+                texts.push((closed.tab.id, text.clone()));
+                closed.kept = true;
+            }
+        }
+        let session = self.session();
+        self.answers.push(self.saver.save(session, texts));
+    }
+
+    fn send_all_again(&mut self) {
+        self.tabs.iter_mut().for_each(|tab| tab.kept = None);
+        self.closed.iter_mut().for_each(|closed| closed.kept = false);
+    }
+
+    /// Keeps everything and waits until it is on the disk.
+    pub fn keep_now(&mut self) -> io::Result<()> {
+        self.keep();
+        for answer in std::mem::take(&mut self.answers) {
+            let answer = answer
+                .recv()
+                .unwrap_or_else(|_| Err(io::Error::other("the saving thread stopped")));
+            if let Err(error) = answer {
+                self.send_all_again();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn session(&self) -> Session {
+        let mut place = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let known = unsafe { GetWindowPlacement(self.window, &mut place) }.is_ok();
+        let r = place.rcNormalPosition;
+        // Notes with nothing in them do not come back, except when there is nothing else.
+        let tabs: Vec<&Tab> = self.tabs.iter().filter(|tab| !tab.is_blank()).collect();
+        let active = tabs.iter().position(|tab| tab.id == self.tabs[self.active].id);
+        Session {
+            tabs: tabs.iter().map(|tab| tab.record()).collect(),
+            active: active.unwrap_or(0),
+            closed: self.closed.iter().map(|closed| closed.tab.clone()).collect(),
+            window: known.then_some([r.left, r.top, r.right, r.bottom]),
+            maximized: unsafe { IsZoomed(self.window) }.as_bool() || place.flags == WPF_RESTORETOMAXIMIZED,
+        }
+    }
+}
+
+fn unit_at(doc: &Document, at: usize, unit: u32) -> Range<usize> {
+    match unit {
+        1 => at..at,
+        2 => doc.word_at(at),
+        _ => {
+            let line = doc.line_of(at);
+            let end = if line + 1 < doc.lines() {
+                doc.line_start(line + 1)
+            } else {
+                doc.len()
+            };
+            doc.line_start(line)..end
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn stamp(path: &Path) -> Option<u64> {
+    let changed = fs::metadata(path).ok()?.modified().ok()?;
+    Some(changed.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}

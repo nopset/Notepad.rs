@@ -3,10 +3,12 @@
 //! Opening and saving a file without editing it must give back the same bytes.
 
 use encoding_rs::WINDOWS_1252;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
+    #[default]
     Utf8,
     Utf8Bom,
     Utf16Le,
@@ -15,8 +17,9 @@ pub enum Encoding {
     Ansi,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineEnding {
+    #[default]
     CrLf,
     Lf,
     Cr,
@@ -150,14 +153,8 @@ mod tests {
         assert_eq!(round_trip(b"", Encoding::Utf8), "");
         assert_eq!(round_trip("ação 😀".as_bytes(), Encoding::Utf8), "ação 😀");
         assert_eq!(round_trip(b"\xEF\xBB\xBFhi", Encoding::Utf8Bom), "hi");
-        assert_eq!(
-            round_trip(b"\xFF\xFEh\0\x3D\xD8\0\xDE", Encoding::Utf16Le),
-            "h😀"
-        );
-        assert_eq!(
-            round_trip(b"\xFE\xFF\0h\xD8\x3D\xDE\0", Encoding::Utf16Be),
-            "h😀"
-        );
+        assert_eq!(round_trip(b"\xFF\xFEh\0\x3D\xD8\0\xDE", Encoding::Utf16Le), "h😀");
+        assert_eq!(round_trip(b"\xFE\xFF\0h\xD8\x3D\xDE\0", Encoding::Utf16Be), "h😀");
     }
 
     #[test]
