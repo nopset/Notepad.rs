@@ -15,7 +15,7 @@ use windows::{
         Graphics::Gdi::*,
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::{ProcessStatus::*, StationsAndDesktops::*, Threading::*},
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::*,
 };
@@ -28,6 +28,13 @@ const NEXT_TAB: usize = 106;
 const UNDO: usize = 108;
 const REDO: usize = 109;
 const SELECT_ALL: usize = 114;
+const FIND: usize = 116;
+const REPLACE: usize = 117;
+const FIND_NEXT: usize = 118;
+const FIND_PREVIOUS: usize = 119;
+const WORD_WRAP: usize = 120;
+const ZOOM_IN: usize = 121;
+const ZOOM_OUT: usize = 122;
 
 static DESKTOP: OnceLock<usize> = OnceLock::new();
 
@@ -225,6 +232,39 @@ impl Program {
         self.send(WM_COMMAND, command, 0);
     }
 
+    /// The panel to find, and its two fields.
+    fn panel(&self) -> [HWND; 3] {
+        unsafe {
+            let panel = FindWindowExW(Some(self.window), None, w!("notepad.rs panel"), None).unwrap();
+            let find = FindWindowExW(Some(panel), None, w!("EDIT"), None).unwrap();
+            let other = FindWindowExW(Some(panel), Some(find), w!("EDIT"), None).unwrap();
+            [panel, find, other]
+        }
+    }
+
+    fn send_to(&self, window: HWND, message: u32, w: usize, l: isize) {
+        Program {
+            process: HANDLE::default(),
+            window,
+            started: Duration::ZERO,
+        }
+        .send(message, w, l);
+    }
+
+    fn fill(&self, field: HWND, text: &str) {
+        self.send_to(field, EM_SETSEL, 0, -1);
+        self.send_to(field, WM_CLEAR, 0, 0);
+        for unit in text.encode_utf16() {
+            self.send_to(field, WM_CHAR, unit.into(), 0);
+        }
+    }
+
+    fn press(&self, x: i32, y: i32) {
+        let at = (y << 16 | x) as isize;
+        self.send_to(self.panel()[0], WM_LBUTTONDOWN, 0, at);
+        self.send_to(self.panel()[0], WM_LBUTTONUP, 0, at);
+    }
+
     fn mouse(&self, message: u32, x: i32, y: i32) {
         self.send(message, 0, (y << 16 | x & 0xFFFF) as isize);
     }
@@ -280,17 +320,46 @@ impl Program {
 
     /// What was drawn in parts must be the same as drawing everything at once.
     fn check_picture(&self, when: &str) {
-        let parts = self.picture();
+        // What the panel says comes from another thread, at its own time.
+        let mut panel = RECT::default();
+        unsafe {
+            if let Ok(window) = FindWindowExW(Some(self.window), None, w!("notepad.rs panel"), None)
+                && IsWindowVisible(window).as_bool()
+            {
+                GetWindowRect(window, &mut panel).unwrap();
+                let mut corners = [
+                    POINT {
+                        x: panel.left,
+                        y: panel.top,
+                    },
+                    POINT {
+                        x: panel.right,
+                        y: panel.bottom,
+                    },
+                ];
+                MapWindowPoints(None, Some(self.window), &mut corners);
+                (panel.left, panel.top) = (corners[0].x, corners[0].y);
+                (panel.right, panel.bottom) = (corners[1].x, corners[1].y);
+            }
+        }
+        let picture = || {
+            let mut picture = self.picture();
+            for y in panel.top..panel.bottom {
+                picture[(y * 900 + panel.left) as usize..(y * 900 + panel.right) as usize].fill(0);
+            }
+            picture
+        };
+        let parts = picture();
         unsafe {
             let _ = InvalidateRect(Some(self.window), None, false);
         }
-        let mut whole = self.picture();
+        let mut whole = picture();
         // The caret may have blinked in between. In its next turn it is the same again, and what
         // was left behind by mistake is not.
         let clock = Instant::now();
         while whole != parts && clock.elapsed() < Duration::from_millis(1500) {
             sleep(Duration::from_millis(50));
-            whole = self.picture();
+            whole = picture();
         }
         let wrong: Vec<_> = (0..whole.len()).filter(|n| parts[*n] != whole[*n]).collect();
         if let (Some(first), Some(last)) = (wrong.first(), wrong.last()) {
@@ -309,6 +378,9 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         unsafe {
+            if self.process.is_invalid() {
+                return;
+            }
             // Only does something when a test failed half way.
             let _ = TerminateProcess(self.process, 1);
             let _ = CloseHandle(self.process);
@@ -407,6 +479,81 @@ fn mouse_selects_words_and_lines() {
     assert_eq!(folder.kept(), ["one 2 three\r\n"]);
 }
 
+#[test]
+fn finds_and_replaces() {
+    const ALL: (i32, i32) = (445, 57);
+    const ONE: (i32, i32) = (390, 57);
+    const REGEX: (i32, i32) = (358, 21);
+    let folder = Folder::new("find");
+    let program = Program::start(&folder, &[]);
+    program.text("ação um\rAÇÃO dois\ração");
+    program.key(VK_PRIOR);
+    program.key(VK_HOME);
+    program.command(REPLACE);
+    let [_, find, with] = program.panel();
+    program.fill(find, "ação");
+    program.save_picture("find");
+    program.fill(with, "x");
+    program.press(ONE.0, ONE.1);
+    // The second one is selected now, and typing goes over it.
+    program.text("y");
+    program.check_picture("replacing");
+    program.press(ALL.0, ALL.1);
+    program.fill(find, r"(\w+) (\w+)$");
+    program.fill(with, "$2_$1");
+    program.press(REGEX.0, REGEX.1);
+    program.save_picture("regex");
+    program.press(ALL.0, ALL.1);
+    program.fill(find, "(");
+    program.press(ALL.0, ALL.1);
+    program.save_picture("not-valid");
+    program.send_to(find, WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
+    program.check_picture("closed");
+    program.close();
+    assert_eq!(folder.kept(), ["um_x\r\ndois_y\r\nx"]);
+}
+
+#[test]
+fn a_match_is_not_behind_the_panel() {
+    let folder = Folder::new("behind");
+    let file = folder.file("wide.txt", format!("{}needle\r\nlast", " ".repeat(90)).as_bytes());
+    let program = Program::start(&folder, &[&file]);
+    let first = program.picture();
+    program.command(FIND);
+    program.fill(program.panel()[1], "needle");
+    program.save_picture("behind");
+    program.check_picture("behind");
+    // Closing the panel puts the text back where it was.
+    program.send_to(program.panel()[1], WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
+    program.key(VK_LEFT);
+    program.check_picture("back");
+    let rows = |picture: &[u32]| picture[900 * 75..900 * 100].to_vec();
+    let last = program.picture();
+    let same = rows(&first).iter().zip(rows(&last)).filter(|(a, b)| **a == *b).count();
+    assert!(same > 900 * 24, "the text moved: {same}");
+    program.close();
+}
+
+#[test]
+fn zoom_and_word_wrap_are_kept() {
+    let folder = Folder::new("zoom");
+    let program = Program::start(&folder, &[]);
+    program.text(&"a long line ".repeat(30));
+    program.command(ZOOM_IN);
+    program.command(ZOOM_IN);
+    program.command(WORD_WRAP);
+    program.check_picture("zoom");
+    program.save_picture("zoom");
+    program.close();
+    let session = fs::read_to_string(folder.0.join("data/session.json")).unwrap();
+    assert!(session.contains(r#""zoom":120,"no_wrap":true"#), "{session}");
+    let program = Program::start(&folder, &[]);
+    program.command(ZOOM_OUT);
+    program.close();
+    let session = fs::read_to_string(folder.0.join("data/session.json")).unwrap();
+    assert!(session.contains(r#""zoom":110,"no_wrap":true"#), "{session}");
+}
+
 /// The same random steps for each seed.
 fn check_random_steps(first_seed: u32) {
     let folder = Folder::new(&format!("parts-{first_seed}"));
@@ -419,6 +566,10 @@ fn check_random_steps(first_seed: u32) {
     let file = folder.file("long.txt", text.as_bytes());
     let program = Program::start(&folder, &[&file]);
     program.save_picture("text");
+    if first_seed.is_multiple_of(2) {
+        program.command(REPLACE);
+        program.fill(program.panel()[1], "FOX");
+    }
     let mut seed = first_seed;
     let mut random = |below: u32| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -430,7 +581,7 @@ fn check_random_steps(first_seed: u32) {
     let mut done = Vec::new();
     for step in 0..100 {
         let (x, y) = (random(860) as i32, 50 + random(520) as i32);
-        let action = random(12);
+        let action = random(15);
         match action {
             0..=3 => program.key(keys[random(keys.len() as u32) as usize]),
             4 => program.text("w"),
@@ -449,6 +600,12 @@ fn check_random_steps(first_seed: u32) {
             10 => {
                 program.mouse(WM_LBUTTONDOWN, x, y);
                 program.mouse(WM_LBUTTONUP, x, y);
+            }
+            12 => program.command([FIND_NEXT, FIND_PREVIOUS, FIND][random(3) as usize]),
+            13 => program.command([ZOOM_IN, ZOOM_OUT, WORD_WRAP][random(3) as usize]),
+            14 => {
+                let delta = [120i32, 360, -120][random(3) as usize];
+                program.send(WM_MOUSEHWHEEL, (delta << 16) as u32 as usize, 0);
             }
             _ if step % 5 == 0 => program.command(SELECT_ALL),
             // Several changes before anything is drawn.
@@ -539,6 +696,17 @@ fn speed() {
                 program.send(WM_MOUSEWHEEL, (-120i32 << 16) as u32 as usize, 0);
             })
         );
+        program.command(FIND);
+        let [_, find, _] = program.panel();
+        // Each letter searches the whole text, as nothing is found.
+        program.fill(find, "zzzz");
+        println!(
+            "{name}: type in the search {:.2} ms",
+            time(&|| program.send_to(find, WM_CHAR, 'z' as usize, 0))
+        );
+        program.fill(find, "FOX");
+        println!("{name}: next match {:.2} ms", time(&|| program.command(FIND_NEXT)));
+        program.send_to(find, WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
         let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
         let size = size_of_val(&memory) as u32;
         unsafe { GetProcessMemoryInfo(program.process, (&raw mut memory).cast(), size).unwrap() };

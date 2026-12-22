@@ -3,7 +3,10 @@
 //! Positions count characters. Text is kept in a rope, so an edit costs the same in a short note
 //! and in a very long file.
 
-use crate::format::{self, Decoded, Encoding, LineEnding, Unrepresentable};
+use crate::{
+    format::{self, Decoded, Encoding, LineEnding, Unrepresentable},
+    search::Query,
+};
 use ropey::Rope;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -176,6 +179,43 @@ impl Document {
             (caret..to.min(self.len()), Kind::Delete)
         };
         (!range.is_empty()).then(|| self.replace(range, String::new(), kind))
+    }
+
+    /// Replaces every match in one step of undo, and says how many there were. The caret stays at
+    /// the same text.
+    pub fn replace_all(&mut self, query: &Query, with: &str) -> (usize, Option<Change>) {
+        let mut caret = self.text.char_to_byte(self.selection.head);
+        let (mut count, mut first, mut last) = (0, 0, 0);
+        let (mut added, mut taken) = (0, 0);
+        let mut text = String::new();
+        let with = query.with(with, self.line_ending.as_str());
+        query.each(&self.text, &with, |found, with| {
+            if count == 0 {
+                first = found.start;
+            } else {
+                text.extend(self.text.byte_slice(last..found.start).chunks());
+            }
+            text.push_str(with);
+            if found.end <= caret {
+                added += with.len();
+                taken += found.len();
+            } else if found.start < caret {
+                caret = found.start;
+            }
+            last = found.end;
+            count += 1;
+        });
+        if count == 0 {
+            return (0, None);
+        }
+        let range = self.text.byte_to_char(first)..self.text.byte_to_char(last);
+        let change = self.replace(range, text, Kind::Other);
+        self.selection = Selection::caret(self.text.byte_to_char(caret + added - taken));
+        if let Some(edit) = self.done.last_mut() {
+            edit.after = self.selection;
+        }
+        self.closed = true;
+        (count, Some(change))
     }
 
     fn with_own_line_endings(&self, text: &str) -> String {
@@ -405,6 +445,7 @@ impl Class {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::Options;
 
     fn document(text: &str) -> Document {
         Document::new(format::decode(text.as_bytes()))
@@ -527,6 +568,28 @@ mod tests {
         assert_eq!(d.insert("x", Kind::Typing), same);
         assert!(d.insert("\n", Kind::Typing).lines_moved);
         assert!(d.undo().unwrap().lines_moved || d.text() == "a\nb\nc");
+    }
+
+    #[test]
+    fn replacing_all_is_one_step_and_keeps_the_caret() {
+        let mut d = document("Ação, ação\nreAÇÃO fim");
+        d.move_to(19, false);
+        let query = Query::new("ação", Options::default()).unwrap();
+        let (count, change) = d.replace_all(&query, "é");
+        assert_eq!((count, change.unwrap().lines_moved), (3, true));
+        assert_eq!(d.text(), "é, é\nreé fim");
+        assert_eq!(d.selection(), Selection::caret(10));
+        d.undo();
+        assert_eq!(d.text(), "Ação, ação\nreAÇÃO fim");
+        assert_eq!(d.selection(), Selection::caret(19));
+        d.redo();
+        assert_eq!(d.selection(), Selection::caret(10));
+        // Inside a match, the caret goes to its start.
+        d.undo();
+        d.move_to(8, false);
+        d.replace_all(&query, "");
+        assert_eq!((d.text().to_string().as_str(), d.selection().head), (", \nre fim", 2));
+        assert_eq!(d.replace_all(&query, "x"), (0, None));
     }
 
     #[test]

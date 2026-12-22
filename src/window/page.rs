@@ -17,6 +17,8 @@ pub struct Piece {
     start: Cell<usize>,
     pub len: usize,
     pub height: i32,
+    /// Of its longest row.
+    width: i32,
     text: String,
 }
 
@@ -74,6 +76,8 @@ pub struct View {
     pub top: Place,
     /// Pixels of the top piece that are above the window.
     pub offset: i32,
+    /// Pixels of the text that are past the left side, when long lines are not wrapped.
+    pub left: i32,
     /// The caret is at the end of a wrapped row and not at the start of the next one.
     pub row_end: bool,
     /// The column that up and down try to keep.
@@ -86,19 +90,44 @@ pub struct Page {
     pub row: i32,
     pub width: i32,
     pub height: i32,
+    /// Empty pixels that may be scrolled in above the text, so that nothing covers its start.
+    pub lead: i32,
+    pub wrap: bool,
     pieces: HashMap<Place, Rc<Piece>>,
 }
 
 impl Page {
-    pub fn new(write: IDWriteFactory, format: IDWriteTextFormat, row: i32) -> Self {
-        Self {
+    pub fn new(write: IDWriteFactory, format: IDWriteTextFormat, row: i32, wrap: bool) -> Self {
+        let mut page = Self {
             write,
             format,
             row,
             width: 1,
             height: 1,
+            lead: 0,
+            wrap,
             pieces: HashMap::new(),
+        };
+        page.set_wrap(wrap);
+        page
+    }
+
+    pub fn set_font(&mut self, format: IDWriteTextFormat, row: i32) {
+        (self.format, self.row) = (format, row);
+        self.set_wrap(self.wrap);
+    }
+
+    pub fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        let mode = if wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        };
+        unsafe {
+            let _ = self.format.SetWordWrapping(mode);
         }
+        self.forget();
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
@@ -170,6 +199,7 @@ impl Page {
             start: Cell::new(start),
             len: end - start,
             height,
+            width: metrics.widthIncludingTrailingWhitespace.ceil() as i32,
             text,
         });
         if self.pieces.len() > 1000 {
@@ -184,11 +214,12 @@ impl Page {
         view.top.0 = view.top.0.min(doc.lines() - 1);
         view.top.1 = view.top.1.min(Self::parts(doc, view.top.0) - 1);
         let height = self.piece(doc, view.top).height;
-        view.offset = view.offset.clamp(0, height - self.row);
+        let lead = if view.top == (0, 0) { self.lead } else { 0 };
+        view.offset = view.offset.clamp(-lead, height - self.row);
         // No empty space below the end while there is text above.
         let below = self.below(doc, view, self.height);
         if below < self.height {
-            self.scroll(doc, view, below - self.height);
+            self.scroll_up(doc, view, self.height - below, view.offset.min(0));
         }
     }
 
@@ -207,6 +238,7 @@ impl Page {
     pub fn scroll(&mut self, doc: &Document, view: &mut View, by: i32) -> i32 {
         if by > 0 {
             let room = self.below(doc, view, self.height + by) - self.height;
+            let room = room.max(-view.offset);
             let by = by.min(room).max(0);
             view.offset += by;
             loop {
@@ -218,17 +250,46 @@ impl Page {
                 view.top = next;
             }
         }
-        view.offset += by;
+        -self.scroll_up(doc, view, -by, -self.lead)
+    }
+
+    /// The offset of the first line stops at `first`.
+    fn scroll_up(&mut self, doc: &Document, view: &mut View, by: i32, first: i32) -> i32 {
+        view.offset -= by;
         while view.offset < 0 {
             let Some(above) = Self::before(doc, view.top) else {
-                let by = by - view.offset;
-                view.offset = 0;
-                return by;
+                let past = (first - view.offset).max(0);
+                view.offset += past;
+                return by - past;
             };
             view.top = above;
             view.offset += self.piece(doc, above).height;
         }
         by
+    }
+
+    /// Moves sideways as far as the lines in view go. False when nothing moved.
+    pub fn scroll_across(&mut self, doc: &Document, view: &mut View, by: i32) -> bool {
+        let before = view.left;
+        if self.wrap {
+            view.left = 0;
+        } else {
+            let widest = self.shown(doc, view).iter().map(|(.., piece)| piece.width).max();
+            let last = (widest.unwrap_or(0) + self.row - self.width).max(0);
+            // Shorter lines may have come into view: they do not pull the text back.
+            view.left = (before + by).min(last.max(before)).max(0);
+        }
+        view.left != before
+    }
+
+    /// Puts the line of the caret at a third of the page.
+    pub fn center(&mut self, doc: &Document, view: &mut View) {
+        let at = doc.selection().head;
+        view.top = Self::place(doc, at);
+        let piece = self.piece(doc, view.top);
+        view.offset = self.caret_in(&piece, at, view.row_end).1;
+        self.scroll_up(doc, view, self.height / 3, 0);
+        self.settle(doc, view);
     }
 
     /// The pieces in view, with their place and top edge.
@@ -262,12 +323,26 @@ impl Page {
         let place = Self::place(doc, at);
         let (_, top, piece) = self.shown(doc, view).into_iter().find(|(here, ..)| *here == place)?;
         let (x, y) = self.caret_in(&piece, at, view.row_end);
-        Some((x.round() as i32, top + y))
+        Some((x.round() as i32 - view.left, top + y))
     }
 
     /// Scrolls as little as possible to show the caret. Gives the pixels scrolled, or None after a
     /// jump that keeps nothing of what was in view.
     pub fn reveal(&mut self, doc: &Document, view: &mut View) -> Option<i32> {
+        let scrolled = self.reveal_row(doc, view);
+        if !self.wrap
+            && let Some((x, _)) = self.caret(doc, view)
+            && (x < 0 || x > self.width)
+        {
+            // Some of the text before the caret stays in view.
+            let keep = if x < 0 { self.width / 4 } else { self.width * 3 / 4 };
+            view.left = (view.left + x - keep).max(0);
+            return None;
+        }
+        scrolled
+    }
+
+    fn reveal_row(&mut self, doc: &Document, view: &mut View) -> Option<i32> {
         if let Some((_, y)) = self.caret(doc, view) {
             let past = y + self.row - self.height;
             let by = if y < 0 { y } else { past.max(0) };
@@ -280,7 +355,7 @@ impl Page {
         view.top = place;
         view.offset = self.caret_in(&piece, at, view.row_end).1;
         if !above {
-            self.scroll(doc, view, self.row - self.height);
+            self.scroll_up(doc, view, self.height - self.row, 0);
         }
         self.settle(doc, view);
         None
@@ -291,7 +366,7 @@ impl Page {
         let shown = self.shown(doc, view);
         let inside = shown.iter().find(|(_, top, piece)| y < top + piece.height);
         let (_, top, piece) = inside.or(shown.last()).expect("there is always a line");
-        self.position_in(piece, x, (y - top).clamp(0, piece.height - 1))
+        self.position_in(piece, x + view.left as f32, (y - top).clamp(0, piece.height - 1))
     }
 
     fn position_in(&self, piece: &Piece, x: f32, y: i32) -> (usize, bool) {

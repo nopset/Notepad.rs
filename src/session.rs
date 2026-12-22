@@ -43,6 +43,10 @@ pub struct Session {
     /// Left, top, right and bottom of the window.
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
+    /// In percent. Nothing is the normal size.
+    pub zoom: Option<u32>,
+    /// Long lines go on past the side of the window.
+    pub no_wrap: bool,
 }
 
 pub struct Store {
@@ -184,6 +188,8 @@ mod tests {
             active: 1,
             window: Some([1, 2, 3, 4]),
             maximized: true,
+            zoom: Some(120),
+            no_wrap: true,
         };
         let texts = [(1, "ação\r\n😀".into()), (3, "closed".into())];
         store.save(&session, &texts).unwrap();

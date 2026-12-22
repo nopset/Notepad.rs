@@ -185,8 +185,21 @@ pub fn paste(window: HWND) -> Option<String> {
     }
 }
 
-/// Name, shortcut, command and whether it can be used now. None is a separator.
-pub type Row = Option<(&'static str, &'static str, Command, bool)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Usable,
+    Unusable,
+    Checked,
+}
+
+impl State {
+    pub fn usable(usable: bool) -> Self {
+        if usable { Self::Usable } else { Self::Unusable }
+    }
+}
+
+/// Name, shortcut, command and state. None is a separator.
+pub type Row = Option<(&'static str, &'static str, Command, State)>;
 
 /// Shows a menu at a point of the window, which gets the chosen command as WM_COMMAND.
 pub fn menu(window: HWND, x: i32, y: i32, rows: &[Row]) {
@@ -194,8 +207,12 @@ pub fn menu(window: HWND, x: i32, y: i32, rows: &[Row]) {
         let Ok(menu) = CreatePopupMenu() else { return };
         for row in rows {
             let _ = match row {
-                Some((name, keys, command, usable)) => {
-                    let state = if *usable { MF_STRING } else { MF_STRING | MF_GRAYED };
+                Some((name, keys, command, state)) => {
+                    let state = match state {
+                        State::Usable => MF_STRING,
+                        State::Unusable => MF_STRING | MF_GRAYED,
+                        State::Checked => MF_STRING | MF_CHECKED,
+                    };
                     AppendMenuW(
                         menu,
                         state,

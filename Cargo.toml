@@ -10,6 +10,9 @@ name = "notepad_rs"
 
 [dependencies]
 encoding_rs = "0.8"
+# The engine of the regex crate, without the parts that need the whole text in one piece.
+regex-automata = "0.4"
+regex-syntax = "0.8"
 # Only \n, \r\n and \r end a line, as in the line endings that a file can have.
 ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
 serde = { version = "1", features = ["derive"] }

@@ -4,12 +4,17 @@ mod app;
 mod files;
 mod page;
 mod paint;
+mod panel;
+mod register;
 mod system;
 
 use app::{App, Command, Part};
-use notepad_rs::session::{Session, Store};
+use notepad_rs::{
+    search::Step,
+    session::{Session, Store},
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -32,6 +37,8 @@ use windows::{
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What had the keyboard when the window was last in use.
+    static FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 /// Runs with the state of the window. None when it is in use further up, by a message that Windows
@@ -95,6 +102,11 @@ pub fn run() {
 }
 
 fn start() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--register") => return register::add(),
+        Some("--unregister") => return register::remove(),
+        _ => {}
+    }
     let files: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(|file| std::path::absolute(&file).unwrap_or(file.into()))
@@ -128,7 +140,7 @@ fn start() -> Result<()> {
             WINDOW_EX_STYLE(0),
             &class,
             w!("notepad.rs"),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -154,6 +166,7 @@ fn start() -> Result<()> {
             DispatchMessageW(&message);
         }
         // Direct2D has to go while its libraries are still loaded.
+        panel::release();
         drop(APP.with(|state| state.borrow_mut().take()));
     }
     Ok(())
@@ -232,6 +245,12 @@ fn shortcut(key: VIRTUAL_KEY, shift: bool) -> Option<Command> {
         (VK_C | VK_INSERT, false) => Command::Copy,
         (VK_V, false) => Command::Paste,
         (VK_A, false) => Command::SelectAll,
+        (VK_F, false) => Command::Find,
+        (VK_H, false) => Command::Replace,
+        // The plus sign needs Shift in some keyboards.
+        (VK_OEM_PLUS, _) | (VK_ADD, false) => Command::ZoomIn,
+        (VK_OEM_MINUS, _) | (VK_SUBTRACT, false) => Command::ZoomOut,
+        (VK_0 | VK_NUMPAD0, false) => Command::ZoomReset,
         _ => return None,
     })
 }
@@ -244,6 +263,24 @@ fn command(window: HWND, command: Command) {
         Command::Exit => unsafe {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
+        Command::Find => panel::open(window, false),
+        Command::Replace => panel::open(window, true),
+        Command::FindNext | Command::FindPrevious => {
+            let step = if command == Command::FindNext {
+                Step::Next
+            } else {
+                Step::Previous
+            };
+            if with(|app| app.find_match(step)) == Some(false) {
+                panel::open(window, false);
+            }
+        }
+        Command::SetDefault => {
+            if let Err(error) = register::add().and_then(|()| register::ask_windows(window)) {
+                let text = format!("notepad.rs could not be registered.\n\n{error}");
+                system::message(window, &text, MB_OK);
+            }
+        }
         _ => {
             with(|app| app.command(command));
         }
@@ -264,6 +301,9 @@ fn key(window: HWND, key: VIRTUAL_KEY) -> bool {
     match (key, shift, ctrl) {
         (VK_INSERT, true, false) => command(window, Command::Paste),
         (VK_DELETE, true, false) => command(window, Command::Cut),
+        (VK_F3, false, _) => command(window, Command::FindNext),
+        (VK_F3, true, _) => command(window, Command::FindPrevious),
+        (VK_ESCAPE, ..) => panel::close(window),
         _ => return with(|app| app.key(key, ctrl && !alt, shift)).unwrap_or(false),
     }
     true
@@ -386,6 +426,9 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             WM_LBUTTONDOWN => {
                 let shift = w.0 as u32 & MK_SHIFT_BIT != 0;
+                if GetFocus() != window {
+                    let _ = SetFocus(Some(window));
+                }
                 SetCapture(window);
                 with(|app| app.mouse_down(low(l.0), high(l.0), shift, GetMessageTime()));
                 Some(0)
@@ -432,10 +475,19 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 Some(0)
             }
             WM_MOUSEWHEEL => {
-                with(|app| app.wheel(high(w.0 as isize)));
+                let (delta, keys) = (high(w.0 as isize), w.0 as u32);
+                with(|app| match (keys & MK_CONTROL_BIT != 0, keys & MK_SHIFT_BIT != 0) {
+                    (true, _) => app.wheel_zoom(delta),
+                    (_, true) => app.wheel_across(-delta),
+                    _ => app.wheel(delta),
+                });
                 Some(0)
             }
-            WM_SETCURSOR if low(l.0) == HTCLIENT as i32 => {
+            WM_MOUSEHWHEEL => {
+                with(|app| app.wheel_across(high(w.0 as isize)));
+                Some(0)
+            }
+            WM_SETCURSOR if low(l.0) == HTCLIENT as i32 && w.0 == window.0 as usize => {
                 let mut at = POINT::default();
                 let _ = GetCursorPos(&mut at);
                 let _ = ScreenToClient(window, &mut at);
@@ -448,6 +500,12 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 with(|app| app.char(w.0 as u16));
                 Some(0)
             }
+            WM_SYSKEYDOWN if w.0 == VK_Z.0 as usize => {
+                command(window, Command::WordWrap);
+                Some(0)
+            }
+            // Windows would beep, as no menu has this letter.
+            WM_SYSCHAR if w.0 | 0x20 == 'z' as usize => Some(0),
             // Alt alone would wait for a key of a menu that is not there.
             WM_SYSCOMMAND if w.0 & 0xFFF0 == SC_KEYMENU as usize && l.0 == 0 => Some(0),
             WM_COMMAND => {
@@ -470,6 +528,19 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 let _ = ImmReleaseContext(window, context);
                 None
             }
+            // Back from another program, the keyboard goes to where it was, also in the panel.
+            WM_ACTIVATE => {
+                if w.0 as u32 & 0xFFFF == WA_INACTIVE {
+                    FOCUS.set(GetFocus());
+                    return None;
+                }
+                let last = FOCUS.take();
+                if !IsChild(window, last).as_bool() || !panel::is_open() {
+                    return None;
+                }
+                let _ = SetFocus(Some(last));
+                Some(0)
+            }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 with(|app| app.set_focus(message == WM_SETFOCUS));
                 Some(0)
@@ -478,6 +549,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 with(|app| match w.0 {
                     app::BLINK => app.blink(),
                     app::KEEP => app.keep(),
+                    app::COUNT => app.count_matches(),
                     _ => {
                         let mut at = POINT::default();
                         let _ = GetCursorPos(&mut at);
@@ -501,6 +573,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                     with(|app| app.minimized());
                 } else {
                     with(|app| app.resize(low(l.0), high(l.0)));
+                    panel::place();
                 }
                 Some(0)
             }
@@ -517,10 +590,12 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 let r = *(l.0 as *const RECT);
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+                panel::place();
                 Some(0)
             }
             WM_SETTINGCHANGE if l.0 != 0 && PCWSTR(l.0 as _).as_wide() == w!("ImmersiveColorSet").as_wide() => {
                 with(|app| app.theme_changed());
+                panel::place();
                 None
             }
             WM_DROPFILES => {
@@ -548,6 +623,10 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 }
                 let _ = SetForegroundWindow(window);
                 Some(1)
+            }
+            app::ANSWER => {
+                with(|app| app.take_answers());
+                Some(0)
             }
             app::NOTICE => {
                 for text in with(|app| std::mem::take(&mut app.notices)).unwrap_or_default() {
@@ -582,3 +661,4 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
 }
 
 const MK_SHIFT_BIT: u32 = 4;
+const MK_CONTROL_BIT: u32 = 8;

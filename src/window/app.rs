@@ -3,10 +3,12 @@
 //! Nothing here may show a dialog: while one is open Windows keeps sending messages to the window,
 //! and they need the state. Dialogs are in `mod.rs` and `files.rs`, which hold it only in between.
 
+mod search;
+
 use super::{
     page::{Page, View},
     paint::{self, Canvas, DARK, LIGHT, Surface, Theme, rect},
-    system::{self, Row},
+    system::{self, Row, State},
 };
 use notepad_rs::{
     document::{Change, Document, Kind, Selection},
@@ -33,10 +35,15 @@ use windows::{
 pub const BLINK: usize = 1;
 pub const KEEP: usize = 2;
 pub const DRAG: usize = 3;
+pub const COUNT: usize = 4;
 /// Posted to show the messages in `notices`.
 pub const NOTICE: u32 = WM_APP;
+/// Posted by the thread that searches when it has an answer.
+pub const ANSWER: u32 = WM_APP + 1;
 
 const CLOSED: usize = 20;
+/// In percent.
+const ZOOM: (u32, u32, u32) = (50, 100, 500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -57,6 +64,15 @@ pub enum Command {
     Delete,
     SelectAll,
     Exit,
+    Find,
+    Replace,
+    FindNext,
+    FindPrevious,
+    WordWrap,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SetDefault,
 }
 
 impl Command {
@@ -79,6 +95,15 @@ impl Command {
             Delete,
             SelectAll,
             Exit,
+            Find,
+            Replace,
+            FindNext,
+            FindPrevious,
+            WordWrap,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset,
+            SetDefault,
         ];
         all.into_iter().find(|command| *command as u16 == id)
     }
@@ -210,32 +235,38 @@ pub struct App {
     drag: Drag,
     clicks: (u32, i32, POINT),
     wheel: i32,
+    wheel_across: i32,
+
+    zoom: u32,
+    search: search::Search,
+    /// The panel to find text, which is a window of its own over this one.
+    panel: Option<(HWND, RECT)>,
+    /// What must be drawn again below the panel. Windows does not ask for what is not seen, but
+    /// scrolling brings it into view.
+    covered: Option<RECT>,
 }
 
-struct Fonts {
-    page: Page,
-    label: IDWriteTextFormat,
-    status: IDWriteTextFormat,
+/// The font of the text and the height of its rows.
+fn text_font(write: &IDWriteFactory, scale: f32, zoom: u32) -> Result<(IDWriteTextFormat, i32)> {
+    let scale = scale * zoom as f32 / 100.0;
+    let row = (23.0 * scale).round() as i32;
+    Ok((paint::text_format(write, 15.0 * scale, row)?, row))
 }
 
-fn fonts(write: &IDWriteFactory, scale: f32) -> Result<Fonts> {
-    let row = (23.0 * scale).round();
-    Ok(Fonts {
-        page: Page::new(
-            write.clone(),
-            paint::text_format(write, 15.0 * scale, row as i32)?,
-            row as i32,
-        ),
-        label: paint::label_format(write, 13.0 * scale, false)?,
-        status: paint::label_format(write, 12.0 * scale, true)?,
-    })
+/// The fonts of the names of the tabs and of the line and column.
+fn label_fonts(write: &IDWriteFactory, scale: f32) -> Result<(IDWriteTextFormat, IDWriteTextFormat)> {
+    let label = paint::label_format(write, 13.0 * scale, false)?;
+    Ok((label, paint::label_format(write, 12.0 * scale, true)?))
 }
 
 impl App {
     pub fn new(window: HWND, folder: PathBuf, session: Session) -> Result<Self> {
         let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let Fonts { page, label, status } = fonts(&write, scale)?;
+        let zoom = session.zoom.unwrap_or(ZOOM.1).clamp(ZOOM.0, ZOOM.2);
+        let (format, row) = text_font(&write, scale, zoom)?;
+        let page = Page::new(write.clone(), format, row, !session.no_wrap);
+        let (label, status) = label_fonts(&write, scale)?;
         let dark = system::is_dark();
         system::set_dark(window, dark);
         let ids = session.tabs.iter().chain(&session.closed).map(|tab| tab.id);
@@ -277,6 +308,11 @@ impl App {
             drag: Drag::None,
             clicks: (0, 0, POINT::default()),
             wheel: 0,
+            wheel_across: 0,
+            zoom,
+            search: search::Search::default(),
+            panel: None,
+            covered: None,
         };
         if app.tabs.is_empty() {
             app.add_blank();
@@ -379,26 +415,36 @@ impl App {
 
     // Drawing again
 
-    fn redraw(&self, area: RECT) {
+    fn redraw(&mut self, area: RECT) {
+        if let Some((_, panel)) = self.panel {
+            let (mut below, mut whole) = (RECT::default(), RECT::default());
+            unsafe {
+                if IntersectRect(&mut below, &area, &panel).as_bool() {
+                    let before = self.covered.unwrap_or_default();
+                    let _ = UnionRect(&mut whole, &before, &below);
+                    self.covered = Some(whole);
+                }
+            }
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.window), Some(&area), false);
         }
     }
 
-    pub fn redraw_all(&self) {
+    pub fn redraw_all(&mut self) {
         self.redraw(rect(0, 0, self.width, self.height));
     }
 
-    pub fn redraw_bar(&self) {
+    pub fn redraw_bar(&mut self) {
         self.redraw(rect(0, 0, self.width, self.bar_height()));
     }
 
-    fn redraw_page(&self) {
+    fn redraw_page(&mut self) {
         self.redraw(rect(0, self.bar_height(), self.width, self.height));
     }
 
     /// Rows of the page, from one side of the window to the scrollbar.
-    fn redraw_rows(&self, top: i32, bottom: i32) {
+    fn redraw_rows(&mut self, top: i32, bottom: i32) {
         let area = self.text_area();
         let (top, bottom) = ((area.top + top).max(area.top), (area.top + bottom).min(area.bottom));
         if top < bottom {
@@ -439,13 +485,79 @@ impl App {
 
     pub fn rescale(&mut self, dpi: u32) {
         self.scale = dpi as f32 / 96.0;
-        if let Ok(Fonts { page, label, status }) = fonts(&self.write, self.scale) {
-            (self.page, self.label, self.status) = (page, label, status);
+        if let Ok(fonts) = label_fonts(&self.write, self.scale) {
+            (self.label, self.status) = fonts;
+        }
+        self.text_font_changed();
+    }
+
+    fn text_font_changed(&mut self) {
+        let before = self.page.row;
+        if let Ok((format, row)) = text_font(&self.write, self.scale, self.zoom) {
+            self.page.set_font(format, row);
+        }
+        // The same rows stay at the top.
+        for tab in &mut self.tabs {
+            let view = &mut tab.view;
+            view.offset = view.offset / before * self.page.row;
+            view.left = view.left * self.page.row / before;
+            view.column = None;
         }
         let (width, height) = (self.width, self.height);
         self.resize(width, height);
         self.set_focus(self.focused);
         self.redraw_all();
+    }
+
+    fn set_zoom(&mut self, zoom: u32) {
+        let zoom = zoom.clamp(ZOOM.0, ZOOM.2);
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.text_font_changed();
+            self.keep_soon();
+        }
+    }
+
+    fn set_wrap(&mut self, wrap: bool) {
+        self.page.set_wrap(wrap);
+        for tab in &mut self.tabs {
+            tab.view = View {
+                top: tab.view.top,
+                ..View::default()
+            };
+        }
+        let before = self.doc().selection();
+        let (doc, view, page) = self.parts();
+        page.settle(doc, view);
+        self.redraw_page();
+        self.selection_changed(before, true);
+        self.keep_soon();
+    }
+
+    /// The theme and the scale, for the panel.
+    pub fn look(&self) -> (&'static Theme, f32) {
+        (self.theme, self.scale)
+    }
+
+    pub fn write(&self) -> IDWriteFactory {
+        self.write.clone()
+    }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
+    /// Where the panel to find text is, or None when it is closed.
+    pub fn set_panel(&mut self, panel: Option<(HWND, RECT)>) {
+        self.panel = panel;
+        self.page.lead = panel.map_or(0, |(_, area)| (area.bottom - self.text_area().top).max(0));
+        let (doc, view, page) = self.parts();
+        let before = view.offset;
+        page.settle(doc, view);
+        if view.offset != before {
+            self.redraw_page();
+        }
+        self.place_caret();
     }
 
     pub fn theme_changed(&mut self) {
@@ -475,6 +587,7 @@ impl App {
             let _ = DeleteObject(region.into());
             let _ = ValidateRect(Some(self.window), None);
         }
+        parts.extend(self.covered.take());
         for part in parts {
             let part = rect(
                 part.left.max(0),
@@ -497,6 +610,7 @@ impl App {
             Vec::new()
         };
         let theme = self.theme;
+        let text_left = area.left - self.tabs[self.active].view.left;
         let (doc, selected) = (self.doc(), self.doc().selection().range());
         self.surface.draw(part, |canvas| {
             canvas.fill(part, theme.paper);
@@ -509,7 +623,7 @@ impl App {
                 let (from, to) = (selected.start.max(start), selected.end.min(end));
                 if from < to {
                     for spot in piece.areas(from - start, to - start) {
-                        let (left, top) = (area.left as f32 + spot.left, y + spot.top.round() as i32);
+                        let (left, top) = (text_left as f32 + spot.left, y + spot.top.round() as i32);
                         let right = (left + spot.width).ceil() as i32;
                         canvas.fill(rect(left as i32, top, right, top + self.page.row), theme.selection);
                     }
@@ -518,12 +632,19 @@ impl App {
                 if selected.start <= end && selected.end > end && doc.line_end(doc.line_of(start)) == end {
                     let at = piece.areas(piece.len, piece.len);
                     let (x, top) = at.first().map_or((0.0, 0.0), |spot| (spot.left, spot.top));
-                    let (left, top) = (area.left + x as i32, y + top.round() as i32);
+                    let (left, top) = (text_left + x as i32, y + top.round() as i32);
                     canvas.fill(rect(left, top, left + self.px(6), top + self.page.row), theme.selection);
                 }
-                canvas.layout(area.left, y, &piece.layout, theme.ink);
+                canvas.layout(text_left, y, &piece.layout, theme.ink);
             }
-            if let Some(caret) = self.caret.filter(|_| self.caret_on && self.focused) {
+            if text_left < area.left {
+                // Past the side, text stops where the margin starts.
+                canvas.fill(rect(0, area.top, area.left - self.px(2), area.bottom), theme.paper);
+            }
+            if let Some(caret) = self
+                .caret
+                .filter(|_| self.caret_on && (self.focused || self.panel.is_some()))
+            {
                 canvas.fill(caret, theme.rust);
             }
             // Rows that are half in view do not go over the rest of the window.
@@ -546,7 +667,10 @@ impl App {
         let doc = self.doc();
         let line = doc.line_of(doc.selection().head);
         let column = doc.selection().head - doc.line_start(line);
-        let text = format!("Ln {}, Col {}", line + 1, column + 1);
+        let mut text = format!("Ln {}, Col {}", line + 1, column + 1);
+        if self.zoom != ZOOM.1 {
+            text = format!("{}%     {text}", self.zoom);
+        }
         canvas.text(
             rect(0, area.top, area.right - self.px(8), area.bottom),
             &text,
@@ -674,7 +798,7 @@ impl App {
         let lines = self.doc().lines() as f64;
         let fit = f64::from(self.page.height / self.page.row);
         let below = lines - view.top.0 as f64;
-        if view.top == (0, 0) && view.offset == 0 && lines <= fit && self.doc().len() < 2000 {
+        if view.top == (0, 0) && view.offset <= 0 && lines <= fit && self.doc().len() < 2000 {
             return None;
         }
         let area = self.scrollbar();
@@ -720,7 +844,7 @@ impl App {
         }
         let area = self.text_area();
         let height = area.bottom - area.top;
-        let waiting = unsafe { GetUpdateRect(self.window, None, false) }.as_bool();
+        let waiting = self.covered.is_some() || unsafe { GetUpdateRect(self.window, None, false) }.as_bool();
         if by.abs() >= height || waiting {
             self.redraw_page();
             return;
@@ -737,6 +861,29 @@ impl App {
             self.redraw_rows(0, -by);
         }
         self.redraw(self.scrollbar());
+    }
+
+    /// The wheel goes sideways when it is turned with Shift, or tilted.
+    pub fn wheel_across(&mut self, delta: i32) {
+        self.wheel_across += delta * self.page.row * 3;
+        let by = self.wheel_across / 120;
+        self.wheel_across -= by * 120;
+        self.scroll_across(by);
+    }
+
+    fn scroll_across(&mut self, by: i32) {
+        let (doc, view, page) = self.parts();
+        if page.scroll_across(doc, view, by) {
+            self.redraw_page();
+            self.place_caret();
+        }
+    }
+
+    pub fn wheel_zoom(&mut self, delta: i32) {
+        self.wheel += delta;
+        let steps = self.wheel / 120;
+        self.wheel -= steps * 120;
+        self.set_zoom(self.zoom.saturating_add_signed(steps * 10));
     }
 
     pub fn wheel(&mut self, delta: i32) {
@@ -773,7 +920,7 @@ impl App {
         let row = page.row;
         let place = page
             .caret(doc, view)
-            .filter(|(_, y)| *y > -row && *y < area.bottom - area.top);
+            .filter(|(x, y)| *y > -row && *y < area.bottom - area.top && *x >= 0 && *x <= page.width);
         let caret = place.map(|(x, y)| {
             let (left, top) = (area.left + x - width / 2, area.top + y);
             rect(left, top + inset, left + width, top + row - inset)
@@ -850,6 +997,7 @@ impl App {
                 Some(by) => self.scrolled(by),
                 None => self.redraw_page(),
             }
+            self.uncover_caret();
         }
         let after = self.doc().selection();
         if before != after && !(before.is_empty() && after.is_empty()) {
@@ -869,6 +1017,20 @@ impl App {
         self.redraw(self.status_area());
         self.place_caret();
         self.wake_caret();
+    }
+
+    /// Scrolls when the panel is over the caret.
+    fn uncover_caret(&mut self) {
+        let Some((_, panel)) = self.panel else { return };
+        self.place_caret();
+        if let Some(caret) = self.caret
+            && caret.top < panel.bottom
+            && caret.right > panel.left
+        {
+            let (doc, view, page) = self.parts();
+            let moved = page.scroll(doc, view, caret.top - panel.bottom);
+            self.scrolled(moved);
+        }
     }
 
     fn select(&mut self, selection: Selection) {
@@ -929,6 +1091,7 @@ impl App {
         if was_unsaved != self.tabs[self.active].is_unsaved() {
             self.redraw_bar();
         }
+        self.search_changed();
         self.keep_soon();
     }
 
@@ -1050,13 +1213,19 @@ impl App {
                 self.parts().0.select(Selection { anchor: 0, head });
                 self.selection_changed(before, false);
             }
+            Command::WordWrap => self.set_wrap(!self.page.wrap),
+            Command::ZoomIn => self.set_zoom(self.zoom / 10 * 10 + 10),
+            Command::ZoomOut => self.set_zoom(self.zoom.div_ceil(10) * 10 - 10),
+            Command::ZoomReset => self.set_zoom(ZOOM.1),
+            // These need a dialog or the panel.
             Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
+            Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious | Command::SetDefault => {}
         }
     }
 
     pub fn main_menu(&self) -> Vec<Row> {
-        let row = |name, keys, command| Some((name, keys, command, true));
-        vec![
+        let row = |name, keys, command| Some((name, keys, command, State::Usable));
+        let mut rows = vec![
             row("New", "Ctrl+N", Command::New),
             row("Open…", "Ctrl+O", Command::Open),
             row("Save", "Ctrl+S", Command::Save),
@@ -1067,25 +1236,45 @@ impl App {
                 "Reopen closed tab",
                 "Ctrl+Shift+T",
                 Command::Reopen,
-                !self.closed.is_empty(),
+                State::usable(!self.closed.is_empty()),
             )),
             None,
+            row("Find", "Ctrl+F", Command::Find),
+            row("Replace", "Ctrl+H", Command::Replace),
+            None,
+            Some((
+                "Word wrap",
+                "Alt+Z",
+                Command::WordWrap,
+                if self.page.wrap { State::Checked } else { State::Usable },
+            )),
+            row("Zoom in", "Ctrl++", Command::ZoomIn),
+            row("Zoom out", "Ctrl+-", Command::ZoomOut),
+        ];
+        if self.zoom != ZOOM.1 {
+            rows.push(row("Reset zoom", "Ctrl+0", Command::ZoomReset));
+        }
+        rows.extend([
+            None,
+            row("Set as default…", "", Command::SetDefault),
             row("Exit", "Alt+F4", Command::Exit),
-        ]
+        ]);
+        rows
     }
 
     pub fn text_menu(&self) -> Vec<Row> {
-        let selected = !self.doc().selection().is_empty();
+        let always = State::Usable;
+        let selected = State::usable(!self.doc().selection().is_empty());
         vec![
-            Some(("Undo", "Ctrl+Z", Command::Undo, true)),
-            Some(("Redo", "Ctrl+Y", Command::Redo, true)),
+            Some(("Undo", "Ctrl+Z", Command::Undo, always)),
+            Some(("Redo", "Ctrl+Y", Command::Redo, always)),
             None,
             Some(("Cut", "Ctrl+X", Command::Cut, selected)),
             Some(("Copy", "Ctrl+C", Command::Copy, selected)),
-            Some(("Paste", "Ctrl+V", Command::Paste, true)),
+            Some(("Paste", "Ctrl+V", Command::Paste, always)),
             Some(("Delete", "Del", Command::Delete, selected)),
             None,
-            Some(("Select all", "Ctrl+A", Command::SelectAll, true)),
+            Some(("Select all", "Ctrl+A", Command::SelectAll, always)),
         ]
     }
 
@@ -1182,6 +1371,10 @@ impl App {
                 if past != 0 {
                     self.scroll(past.clamp(-self.page.row * 3, self.page.row * 3));
                 }
+                let aside = (x - area.left).min(0) + (x - self.scrollbar().left).max(0);
+                if aside != 0 {
+                    self.scroll_across(aside.clamp(-self.page.row * 3, self.page.row * 3));
+                }
                 let (at, row_end) = self.position(x, y.clamp(area.top, area.bottom - 1));
                 let (doc, view, _) = self.parts();
                 view.row_end = row_end && unit == 1;
@@ -1204,7 +1397,7 @@ impl App {
                 }
                 // Outside the window it goes on scrolling without the mouse moving.
                 unsafe {
-                    if past != 0 {
+                    if past != 0 || (aside != 0 && !self.page.wrap) {
                         SetTimer(Some(self.window), DRAG, 30, None);
                     } else {
                         let _ = KillTimer(Some(self.window), DRAG);
@@ -1357,6 +1550,7 @@ impl App {
         self.redraw_all();
         self.place_caret();
         self.wake_caret();
+        self.search_changed();
         self.keep_soon();
     }
 
@@ -1548,6 +1742,8 @@ impl App {
             closed: self.closed.iter().map(|closed| closed.tab.clone()).collect(),
             window: known.then_some([r.left, r.top, r.right, r.bottom]),
             maximized: unsafe { IsZoomed(self.window) }.as_bool() || place.flags == WPF_RESTORETOMAXIMIZED,
+            zoom: (self.zoom != ZOOM.1).then_some(self.zoom),
+            no_wrap: !self.page.wrap,
         }
     }
 }

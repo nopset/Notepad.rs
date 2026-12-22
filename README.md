@@ -12,6 +12,15 @@ Requires Windows and the stable Rust toolchain (MSVC).
 cargo build --release
 ```
 
+## Default app
+
+**Set as default…** in the menu registers the program for text files and opens the Windows settings, where the
+choice is made. To undo the registration:
+
+```
+notepad-rs --unregister
+```
+
 ## Test
 
 ```
