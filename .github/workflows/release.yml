@@ -1,0 +1,65 @@
+# Builds the program and the installer, and tries the installer on a clean Windows.
+# A tag like v0.1.0 also makes a draft of the release, which is published by hand.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is not v$version" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Build
+        run: |
+          $env:RUSTFLAGS = "-Ctarget-feature=+crt-static --remap-path-prefix=$env:USERPROFILE\.cargo=cargo --remap-path-prefix=$env:USERPROFILE\.rustup=rustup --remap-path-prefix=$pwd=notepad.rs"
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          $env:RUSTFLAGS = ""
+          cargo test --lib --test import --test stress --locked
+          if ($LASTEXITCODE) { exit 1 }
+          cmd /c "cargo run --locked --example licenses > target\THIRD-PARTY.txt"
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Host }
+          & $iscc "/DVersion=$env:VERSION" installer\notepad-rs.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target\release\notepad-rs.exe "target\installer\notepad-rs-$env:VERSION.exe"
+          Copy-Item target\THIRD-PARTY.txt target\installer
+          Set-Location target\installer
+          Get-FileHash *.exe | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } | Set-Content SHA256SUMS.txt
+          Get-ChildItem | Format-Table Name, Length
+
+      - name: Install and uninstall
+        run: installer\test.ps1 "target\installer\notepad-rs-$env:VERSION-setup.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notepad-rs
+          path: target/installer
+          if-no-files-found: error
+
+      - name: Draft of the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME --draft --title "notepad.rs $env:VERSION" --generate-notes (Get-ChildItem target\installer).FullName

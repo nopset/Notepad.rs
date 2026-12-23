@@ -3,6 +3,7 @@
 pub mod document;
 pub mod format;
 pub mod load;
+pub mod notepad;
 pub mod search;
 pub mod session;
 pub mod text;

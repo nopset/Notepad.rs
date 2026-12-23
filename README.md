@@ -10,6 +10,7 @@ Plain text editor for Windows, written in Rust with Win32 and DirectWrite.
 - Find and replace with regular expressions, zoom, word wrap, light and dark theme.
 - Any installed font and weight, except symbol fonts, with the text itself as the preview.
 - Keeps unsaved text when it closes and brings it back, without asking.
+- Offers once, on the first start, to open the notes of the Windows 11 Notepad. It only reads them.
 - Keeps the encoding and the line endings of each file.
 - Has no syntax highlighting, formatting, accounts, AI, telemetry or network access.
 
@@ -62,6 +63,9 @@ Requires Windows and the stable Rust toolchain (MSVC).
 ```
 cargo build --release
 ```
+
+The [release workflow](.github/workflows/release.yml) also builds the installer, with Inno Setup and
+[installer/notepad-rs.iss](installer/notepad-rs.iss). It installs for one user, without administrator rights.
 
 ## Default app
 

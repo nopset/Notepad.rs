@@ -71,7 +71,7 @@ fn a_font_is_chosen_with_the_keyboard() {
 
     // It comes back, and Esc puts it back after others were seen.
     let program = Program::start(&folder, &[]);
-    assert!(program.picture() == bold);
+    assert!(program.looks_like(&bold));
     open(&program);
     for key in [VK_DOWN, VK_DOWN, VK_NEXT, VK_RIGHT, VK_HOME, VK_TAB, VK_END, VK_PRIOR] {
         program.stroke(&[], key);
@@ -79,14 +79,14 @@ fn a_font_is_chosen_with_the_keyboard() {
     }
     program.stroke(&[], VK_ESCAPE);
     assert!(program.fonts().is_none());
-    assert!(program.picture() == bold);
+    assert!(program.looks_like(&bold));
     // The usual one needs no words in the session.
     open(&program);
     program.type_keys("CONSO");
     program.stroke(&[], VK_RIGHT);
     program.stroke(&[], VK_HOME);
     program.stroke(&[], VK_RETURN);
-    assert!(program.picture() == usual);
+    assert!(program.looks_like(&usual));
     assert_eq!(close(&folder, program), None);
 }
 
@@ -194,12 +194,12 @@ fn a_font_that_is_not_installed() {
         text["font"] = serde_json::json!({ "name": name, "weight": weight });
         fs::write(&session, text.to_string()).unwrap();
         let program = Program::start(&folder, &[]);
-        assert!(program.picture() == usual, "{name:?} {weight}");
+        assert!(program.looks_like(&usual), "{name:?} {weight}");
         // Looking at the others is no choice.
         open(&program);
         program.stroke(&[], VK_DOWN);
         program.stroke(&[], VK_ESCAPE);
-        assert!(program.picture() == usual, "{name:?} {weight}");
+        assert!(program.looks_like(&usual), "{name:?} {weight}");
         assert_eq!(close(&folder, program), font(name, weight));
     }
     let program = Program::start(&folder, &[]);

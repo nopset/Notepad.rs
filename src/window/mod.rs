@@ -12,6 +12,7 @@ mod system;
 use app::{App, Command, Part};
 use notepad_rs::{
     document::Kind,
+    notepad::{self, Note},
     search::Step,
     session::{Session, Store},
 };
@@ -21,6 +22,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
+    sync::mpsc::{Receiver, channel},
 };
 use windows::{
     Win32::{
@@ -42,6 +44,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Files that wait for `app::GIVEN`.
     static GIVEN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// The answer of the thread that looks for the notes of the Windows Notepad.
+    static NOTES: RefCell<Option<Receiver<Vec<Note>>>> = const { RefCell::new(None) };
     /// The window is about to end, and takes no more files.
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     /// What had the keyboard when the window was last in use.
@@ -189,6 +193,7 @@ fn start() -> Result<()> {
         fit(window);
         let _ = ShowWindow(window, show);
         let _ = UpdateWindow(window);
+        look_for_notes(window);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -202,6 +207,56 @@ fn start() -> Result<()> {
         paint::release();
     }
     Ok(())
+}
+
+/// Once, the program offers to bring the notes that are open in the Windows Notepad. Looking for
+/// them is the work of another thread.
+fn look_for_notes(window: HWND) {
+    if with(|app| app.offered) != Some(false) || system::is_elevated() {
+        return;
+    }
+    // A program with another data folder is a test, which has to say where to look.
+    let folder = match (
+        std::env::var_os("NOTEPAD_RS_NOTES"),
+        std::env::var_os("NOTEPAD_RS_DATA"),
+    ) {
+        (Some(folder), _) => PathBuf::from(folder),
+        (None, Some(_)) => return,
+        (None, None) => {
+            let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+                return;
+            };
+            PathBuf::from(local).join("Packages/Microsoft.WindowsNotepad_8wekyb3d8bbwe/LocalState")
+        }
+    };
+    let (answer, notes) = channel();
+    NOTES.set(Some(notes));
+    let window = window.0 as usize;
+    std::thread::spawn(move || {
+        let _ = answer.send(notepad::notes(&folder));
+        let _ = unsafe { PostMessageW(Some(HWND(window as _)), app::NOTES, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+fn offer_notes(window: HWND) {
+    let Some(notes) = NOTES.take().and_then(|notes| notes.try_recv().ok()) else {
+        return;
+    };
+    let question = match notes.len() {
+        0 => None,
+        1 => Some("There is 1 note open in the Windows Notepad.".to_owned()),
+        count => Some(format!("There are {count} notes open in the Windows Notepad.")),
+    };
+    let wanted = question.is_some_and(|question| {
+        let more = "Do you want to open them here too? Nothing changes in the Windows Notepad.";
+        let more = if notes.len() == 1 {
+            more.replace("them", "it")
+        } else {
+            more.into()
+        };
+        system::ask(window, &format!("{question}\n\n{more}"))
+    });
+    with(|app| app.import(if wanted { notes } else { Vec::new() }));
 }
 
 /// Puts the window where it was, if there is still a monitor there.
@@ -725,6 +780,10 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             app::GIVEN => {
                 with(|app| app.open(&GIVEN.take()));
+                Some(0)
+            }
+            app::NOTES => {
+                offer_notes(window);
                 Some(0)
             }
             app::SAVED => {

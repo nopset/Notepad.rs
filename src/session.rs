@@ -78,6 +78,8 @@ pub struct Session {
     pub no_wrap: bool,
     /// Nothing is the usual one.
     pub font: Option<Font>,
+    /// The offer to import the notes of the Windows Notepad had its answer.
+    pub offered: bool,
 }
 
 pub struct Store {
@@ -281,6 +283,7 @@ mod tests {
                 name: "Yu Gothic".into(),
                 weight: 300,
             }),
+            offered: true,
         };
         let texts = [(1, "ação\r\n😀".into()), (3, "closed".into())];
         assert_eq!(store.save(&session, &texts).unwrap(), NONE);

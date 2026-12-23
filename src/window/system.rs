@@ -99,6 +99,12 @@ pub fn message(window: HWND, text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
     answer == IDYES || answer == IDOK
 }
 
+/// A question where nothing is wrong.
+pub fn ask(window: HWND, text: &str) -> bool {
+    let buttons = MB_YESNO | MB_ICONQUESTION;
+    unsafe { MessageBoxW(Some(window), &HSTRING::from(text), w!("notepad.rs"), buttons) == IDYES }
+}
+
 const FILTERS: [COMDLG_FILTERSPEC; 2] = [
     COMDLG_FILTERSPEC {
         pszName: w!("Text files (*.txt)"),

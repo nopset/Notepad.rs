@@ -14,6 +14,7 @@ use notepad_rs::{
     document::{Change, Document, Kind, Selection},
     format::Encoding,
     load::{Loaded, load},
+    notepad::Note,
     session::{self, Font, Saved, Saver, Session, Store},
     text::Text,
 };
@@ -51,6 +52,8 @@ pub const NOTICE: u32 = WM_APP;
 pub const ANSWER: u32 = WM_APP + 1;
 #[cfg(debug_assertions)]
 pub const RESCALE: u32 = WM_APP + 2;
+/// Posted by the thread that looks for the notes of the Windows Notepad.
+pub const NOTES: u32 = WM_APP + 5;
 /// Posted by the thread that writes the session when it is on the disk.
 pub const SAVED: u32 = WM_APP + 3;
 /// Posted to open the files that another start of the program gave to this one.
@@ -307,6 +310,8 @@ pub struct App {
     wheel_across: i32,
     /// Pixels of the tabs that are past the left side, when they do not fit.
     tabs_left: i32,
+    /// The offer to import the notes of the Windows Notepad had its answer.
+    pub offered: bool,
     /// None when Windows cannot give it.
     icon: Option<Icon>,
 
@@ -376,6 +381,7 @@ impl App {
             theme: if dark { &DARK } else { &LIGHT },
             scale,
             icon: icon(scale),
+            offered: session.offered,
             width: 0,
             height: 0,
             focused: false,
@@ -2021,6 +2027,62 @@ impl App {
         Some(self.tabs.len() - 1)
     }
 
+    /// The answer to the offer, which is not made again. The notes come after the tabs that are
+    /// already there.
+    pub fn import(&mut self, notes: Vec<Note>) {
+        self.offered = true;
+        self.end_drag();
+        let mut first = None;
+        for note in notes {
+            let path = (!note.path.is_empty()).then(|| PathBuf::from(&note.path));
+            if path.as_ref().is_some_and(|path| self.find(path).is_some()) {
+                continue;
+            }
+            let name = match &path {
+                Some(path) => file_name(path),
+                None => note.title().unwrap_or("Untitled".into()),
+            };
+            let Some(text) = note.text else {
+                // All of it is in the file, if that is still there.
+                if let Some(tab) = path.filter(|path| path.is_file()).and_then(|path| self.open_tab(&path)) {
+                    first.get_or_insert(tab);
+                }
+                continue;
+            };
+            let record = session::Tab {
+                id: self.next_id,
+                name,
+                unsaved: true,
+                // When the file changed after the text did, saving asks first.
+                stamp: path.as_deref().and_then(stamp).map(|now| now.min(note.since)),
+                ..Default::default()
+            };
+            self.next_id += 1;
+            let doc = Document::unsaved(Loaded {
+                text: Rope::from(text),
+                encoding: note.encoding,
+                line_ending: note.line_ending,
+            });
+            let tab = Tab {
+                path,
+                doc: Some(doc),
+                ..Tab::from_record(record)
+            };
+            let place = if self.tabs[self.active].is_blank() {
+                self.tabs[self.active] = tab;
+                self.active
+            } else {
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            };
+            first.get_or_insert(place);
+        }
+        if let Some(tab) = first {
+            self.activate(tab);
+        }
+        self.keep_soon();
+    }
+
     /// After the text of a tab was written to a file.
     pub fn saved(&mut self, id: u64, revision: u64, path: PathBuf, encoding: Encoding, stamp: Option<u64>) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
@@ -2177,6 +2239,7 @@ impl App {
             zoom: (self.zoom != ZOOM.1).then_some(self.zoom),
             no_wrap: !self.page.wrap,
             font: (self.font != Font::default()).then(|| self.font.clone()),
+            offered: self.offered,
         }
     }
 }

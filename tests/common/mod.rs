@@ -559,6 +559,20 @@ impl Program {
         save(name, &self.picture(), self.size());
     }
 
+    /// Whether the window looks as in a picture, in some turn of the caret.
+    pub fn looks_like(&self, before: &[u32]) -> bool {
+        let clock = Instant::now();
+        while clock.elapsed() < Duration::from_millis(1500) {
+            let now = self.picture();
+            let wrong: Vec<_> = (0..now.len()).filter(|n| now[*n] != before[*n]).collect();
+            if wrong.is_empty() || is_rounding(&now, before, &wrong, self.size().0 as usize).0 {
+                return true;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
     /// What was drawn in parts must be the same as drawing everything at once.
     pub fn check_picture(&self, when: &str) {
         // What the panel says comes from another thread, at its own time.
@@ -617,12 +631,8 @@ impl Program {
             save("failed-whole", &whole, self.size());
             let columns = wrong.iter().map(|n| n % row);
             let (left, right) = (columns.clone().min().unwrap(), columns.max().unwrap());
-            let (far, together) = differences(&parts, &whole, &wrong, row);
-            // Windows keeps the letters that it has drawn, and uses them again at places that
-            // differ by a small part of a pixel. Then some of their edges are a little lighter or
-            // darker than before. A mistake of the program is larger, or has more pixels together.
-            let faint = far <= 64 && together <= 40 || far <= 80 && together <= 12;
-            if wrong.len() <= whole.len() / 500 && faint {
+            let (rounding, far, together) = is_rounding(&parts, &whole, &wrong, row);
+            if rounding {
                 println!("rounding: {} pixels by up to {far}, {together} together", wrong.len());
                 return;
             }
@@ -636,8 +646,11 @@ impl Program {
     }
 }
 
-/// The largest difference of a color, and the most wrong pixels that are near each other.
-fn differences(one: &[u32], other: &[u32], wrong: &[usize], row: usize) -> (i32, usize) {
+/// Windows keeps the letters that it has drawn, and uses them again at places that differ by a small
+/// part of a pixel. Then some of their edges are a little lighter or darker than before. A mistake
+/// of the program is larger, or has more pixels together. Also gives the largest difference of a
+/// color, and the most wrong pixels that are near each other.
+fn is_rounding(one: &[u32], other: &[u32], wrong: &[usize], row: usize) -> (bool, i32, usize) {
     let near = |a: usize, b: usize| (a % row).abs_diff(b % row) <= 4 && (a / row).abs_diff(b / row) <= 4;
     let around = |n: usize| wrong.iter().filter(|other| near(n, **other)).count();
     let color = |pixel: u32, shift: u32| (pixel >> shift & 0xFF) as i32;
@@ -645,7 +658,9 @@ fn differences(one: &[u32], other: &[u32], wrong: &[usize], row: usize) -> (i32,
     let most = wrong.iter().flat_map(|n| [0, 8, 16].map(|shift| far(*n, shift)));
     // Counting takes long when much is wrong.
     let together = wrong.iter().take(2000).map(|n| around(*n));
-    (most.max().unwrap_or(0), together.max().unwrap_or(0))
+    let (far, together) = (most.max().unwrap_or(0), together.max().unwrap_or(0));
+    let faint = far <= 64 && together <= 40 || far <= 80 && together <= 12;
+    (wrong.len() <= one.len() / 500 && faint, far, together)
 }
 
 impl Drop for Program {
