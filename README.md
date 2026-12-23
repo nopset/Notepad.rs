@@ -1,6 +1,6 @@
 # notepad.rs
 
-Plain text editor for Windows, written in Rust with Win32, DirectWrite and Direct2D.
+Plain text editor for Windows, written in Rust with Win32 and DirectWrite.
 
 **Status:** in development, no release yet.
 
@@ -11,45 +11,29 @@ Plain text editor for Windows, written in Rust with Win32, DirectWrite and Direc
 - Keeps the encoding and the line endings of each file.
 - Has no syntax highlighting, formatting, accounts, AI, telemetry or network access.
 
-## Speed
+## Speed and memory
 
-Measured by what the screen shows, in milliseconds. Medians; the best of each column is in bold.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/comparison-dark.svg">
+  <img src="assets/comparison-light.svg" width="880" alt="Bars that compare six programs. Time to open, in ms: notepad.rs 31, Windows 11 Notepad 184, Classic Notepad 47, Notepad4 54, Notepad3 106, Notepad++ 308. Time to open 100 MB, in ms: 305, 3540, 437, 1145, 3829, 646. Memory with an empty window, in MB: 3, 101, 3, 59, 62, 67. Memory with 100 MB open, in MB: 118, 682, 211, 180, 339, 280.">
+</picture>
 
-| | Window seen | Ready | Ready, 100 MB | End of 100 MB seen | Letter | Letter, 1 MB | Letter, 100 MB |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **notepad.rs** | **30** | **257** | **284** | **309** | 11 | 11 | 10 |
-| Windows 11 Notepad 11.2609 | 179 | 391 | 376 | 3675 | 11 | 12 | 18 |
-| Classic Notepad 10.0.26100 | 44 | 269 | 405 | 425 | 9 | 10 | 24 |
-| Notepad4 26.12 | 49 | 276 | 356 | 1102 | 10 | 10 | 46 |
-| Notepad3 7.26 | 103 | 330 | 1210 | 3806 | **7** | **7** | **7** |
-| Notepad++ 8.9.9 | 282 | 505 | 599 | 624 | 9 | 22 | 1329 |
+- **Time** is what the screen shows, counted from the start of the program. With the 100 MB file, Ctrl+End is pressed as
+  soon as the program is ready, so it ends when the whole file is there. Medians of 7 starts, with the programs taking
+  turns and the files in the disk cache.
+- **Memory** is what belongs to the program alone, 3 seconds after it opened.
+- **Typing** is immediate in all of them: a letter shows 5 to 9 ms after the key. With 100 MB open it takes 8 ms in
+  notepad.rs, 6 in Notepad3, 18 in the Windows 11 Notepad, 23 in the classic one, 46 in Notepad4 and 1352 in Notepad++,
+  which completes words.
+- **On a single processor core**, measured without showing windows, it starts in 24 ms and opens 100 MB in 105 ms. The
+  classic Notepad takes 91 and 879 ms, and Notepad4 131 and 365 ms.
 
-| Private memory, MB | Empty | 1 MB | 100 MB |
-|---|---:|---:|---:|
-| **notepad.rs** | 10 | 15 | **132** |
-| Windows 11 Notepad | 101 | 110 | 683 |
-| Classic Notepad | **3** | **6** | 210 |
-| Notepad4 | 60 | 70 | 180 |
-| Notepad3 | 62 | 87 | 339 |
-| Notepad++ | 65 | 69 | 280 |
+Windows 11 Notepad 11.2609, classic Notepad 10.0.26100, Notepad4 26.12, Notepad3 7.26 and Notepad++ 8.9.9, with default
+settings, except for the warning of Notepad3 about large files, which was off. The last three are code editors and do much
+more. notepad.rs is for plain notes, and has no screen reader support for the text yet.
 
-- **Window seen** is the first picture of the window. **Ready** is when it has its final look, and includes the opening
-  animation of Windows, which is the same for all. **End seen** counts from the start, with Ctrl+End pressed as soon
-  as the program is ready, so it shows when the whole file is there. **Letter** goes from the key to the letter.
-- Windows 11, Ryzen 7 5700X, GeForce RTX 4060, 239 Hz: the screen changes every 4 ms, and smaller differences mean
-  nothing. 7 starts of each kind, with the programs taking turns, and 60 letters.
-- Every program had its default settings, except for the warning of Notepad3 about large files, which was off. All had
-  the same window size but the Windows 11 Notepad, which opens in its own, larger one.
-- Programs and files were already in the disk cache.
-- Notepad++ takes this long to show a letter in large files because it completes words, which notepad.rs does not do.
-  Without that it takes a few milliseconds.
-
-[tests/screen.rs](tests/screen.rs) makes these measurements. [tests/compare.rs](tests/compare.rs) measures without
-showing windows. There, with a single processor core, notepad.rs starts in 93 ms and opens 100 MB in 250 ms; the
-classic Notepad takes 91 and 879 ms, and Notepad4 131 and 365 ms.
-
-Notepad4, Notepad3 and Notepad++ are code editors and do much more. notepad.rs is for plain notes, and has no screen
-reader support for the text yet.
+[tests/screen.rs](tests/screen.rs) measures by the screen, [tests/compare.rs](tests/compare.rs) without showing windows and
+[tests/memory.rs](tests/memory.rs) the memory. [examples/comparison.rs](examples/comparison.rs) draws the picture.
 
 ## How it works
 
@@ -59,7 +43,11 @@ reader support for the text yet.
   counts line endings and builds its part of the tree, and the parts are then joined. The file is never in memory twice.
 - **Only what is seen.** Only the visible lines are laid out, and only the area that changed is drawn. Scrolling moves
   the pixels that are already there.
-- **No graphics card.** Direct2D draws by software. It loads in another thread while the window is created.
+- **No graphics card.** DirectWrite draws the letters and the program the few shapes, in a strip of 96 rows that is copied
+  to the window and used again. There is no picture of the window in memory, and no Direct2D, which took more than half of
+  the start.
+- **One copy of the text.** Undo, the search and the thread that keeps unsaved text share the blocks of the tree. A tab
+  is read when it is shown, and the text of a closed one stays on the disk.
 - **Search in another thread.** The expression runs over the blocks of the tree, without joining the text. The engine
   has no backtracking, so no expression takes exponential time. Lookahead and backreferences are not supported for
   that reason.
@@ -89,4 +77,5 @@ cargo test
 ```
 
 Besides the expected use, the tests compare random edits with a simple model, and send random input, damaged files and
-sessions, and messages from other programs to the window. The windows open on a desktop that is not shown.
+sessions, and messages from other programs to the window, also with little memory left. The windows open on a desktop
+that is not shown.

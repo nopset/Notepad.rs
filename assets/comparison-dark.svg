@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="500" viewBox="0 0 880 500" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14">
+<text x="0" y="17" fill="#ececec" font-size="17" font-weight="600">Time to open</text>
+<text x="0" y="37" fill="#a3a3a3" font-size="13">milliseconds until the window shows</text>
+<text x="156" y="69" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<path fill="#e8743f" d="M166 57h15.9a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-15.9z"/>
+<text x="193.9" y="69" fill="#ececec" font-weight="600">31</text>
+<text x="156" y="96" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
+<path fill="#5f6368" d="M166 84h114.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-114.3z"/>
+<text x="292.3" y="96" fill="#ececec" font-weight="400">184</text>
+<text x="156" y="123" fill="#a3a3a3" font-weight="400" text-anchor="end">Classic Notepad</text>
+<path fill="#5f6368" d="M166 111h26.2a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-26.2z"/>
+<text x="204.2" y="123" fill="#ececec" font-weight="400">47</text>
+<text x="156" y="150" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad4</text>
+<path fill="#5f6368" d="M166 138h30.7a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-30.7z"/>
+<text x="208.7" y="150" fill="#ececec" font-weight="400">54</text>
+<text x="156" y="177" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad3</text>
+<path fill="#5f6368" d="M166 165h64.1a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-64.1z"/>
+<text x="242.1" y="177" fill="#ececec" font-weight="400">106</text>
+<text x="156" y="204" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad++</text>
+<path fill="#5f6368" d="M166 192h194.0a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-194.0z"/>
+<text x="372.0" y="204" fill="#ececec" font-weight="400">308</text>
+<path stroke="#474747" d="M166.5 52V214"/>
+<text x="460" y="17" fill="#ececec" font-size="17" font-weight="600">Time to open 100 MB</text>
+<text x="460" y="37" fill="#a3a3a3" font-size="13">milliseconds until the end of the file shows</text>
+<text x="616" y="69" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<path fill="#e8743f" d="M626 57h11.8a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-11.8z"/>
+<text x="649.8" y="69" fill="#ececec" font-weight="600">305</text>
+<text x="616" y="96" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
+<path fill="#5f6368" d="M626 84h179.1a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-179.1z"/>
+<text x="817.1" y="96" fill="#ececec" font-weight="400">3,540</text>
+<text x="616" y="123" fill="#a3a3a3" font-weight="400" text-anchor="end">Classic Notepad</text>
+<path fill="#5f6368" d="M626 111h18.6a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-18.6z"/>
+<text x="656.6" y="123" fill="#ececec" font-weight="400">437</text>
+<text x="616" y="150" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad4</text>
+<path fill="#5f6368" d="M626 138h55.2a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-55.2z"/>
+<text x="693.2" y="150" fill="#ececec" font-weight="400">1,145</text>
+<text x="616" y="177" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad3</text>
+<path fill="#5f6368" d="M626 165h194.0a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-194.0z"/>
+<text x="832.0" y="177" fill="#ececec" font-weight="400">3,829</text>
+<text x="616" y="204" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad++</text>
+<path fill="#5f6368" d="M626 192h29.4a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-29.4z"/>
+<text x="667.4" y="204" fill="#ececec" font-weight="400">646</text>
+<path stroke="#474747" d="M626.5 52V214"/>
+<text x="0" y="267" fill="#ececec" font-size="17" font-weight="600">Memory</text>
+<text x="0" y="287" fill="#a3a3a3" font-size="13">MB with an empty window</text>
+<text x="156" y="319" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<path fill="#e8743f" d="M166 307h1.9a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-1.9z"/>
+<text x="179.9" y="319" fill="#ececec" font-weight="600">3</text>
+<text x="156" y="346" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
+<path fill="#5f6368" d="M166 334h194.0a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-194.0z"/>
+<text x="372.0" y="346" fill="#ececec" font-weight="400">101</text>
+<text x="156" y="373" fill="#a3a3a3" font-weight="400" text-anchor="end">Classic Notepad</text>
+<path fill="#5f6368" d="M166 361h1.9a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-1.9z"/>
+<text x="179.9" y="373" fill="#ececec" font-weight="400">3</text>
+<text x="156" y="400" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad4</text>
+<path fill="#5f6368" d="M166 388h111.7a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-111.7z"/>
+<text x="289.7" y="400" fill="#ececec" font-weight="400">59</text>
+<text x="156" y="427" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad3</text>
+<path fill="#5f6368" d="M166 415h117.5a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-117.5z"/>
+<text x="295.5" y="427" fill="#ececec" font-weight="400">62</text>
+<text x="156" y="454" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad++</text>
+<path fill="#5f6368" d="M166 442h127.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-127.3z"/>
+<text x="305.3" y="454" fill="#ececec" font-weight="400">67</text>
+<path stroke="#474747" d="M166.5 302V464"/>
+<text x="460" y="267" fill="#ececec" font-size="17" font-weight="600">Memory with 100 MB open</text>
+<text x="460" y="287" fill="#a3a3a3" font-size="13">MB with the file in the window</text>
+<text x="616" y="319" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<path fill="#e8743f" d="M626 307h30.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-30.3z"/>
+<text x="668.3" y="319" fill="#ececec" font-weight="600">118</text>
+<text x="616" y="346" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
+<path fill="#5f6368" d="M626 334h194.0a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-194.0z"/>
+<text x="832.0" y="346" fill="#ececec" font-weight="400">682</text>
+<text x="616" y="373" fill="#a3a3a3" font-weight="400" text-anchor="end">Classic Notepad</text>
+<path fill="#5f6368" d="M626 361h57.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-57.3z"/>
+<text x="695.3" y="373" fill="#ececec" font-weight="400">211</text>
+<text x="616" y="400" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad4</text>
+<path fill="#5f6368" d="M626 388h48.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-48.3z"/>
+<text x="686.3" y="400" fill="#ececec" font-weight="400">180</text>
+<text x="616" y="427" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad3</text>
+<path fill="#5f6368" d="M626 415h94.4a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-94.4z"/>
+<text x="732.4" y="427" fill="#ececec" font-weight="400">339</text>
+<text x="616" y="454" fill="#a3a3a3" font-weight="400" text-anchor="end">Notepad++</text>
+<path fill="#5f6368" d="M626 442h77.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-77.3z"/>
+<text x="715.3" y="454" fill="#ececec" font-weight="400">280</text>
+<path stroke="#474747" d="M626.5 302V464"/>
+<text y="494" fill="#a3a3a3" font-size="13">Shorter is better. Windows 11, Ryzen 7 5700X.</text>
+</svg>
