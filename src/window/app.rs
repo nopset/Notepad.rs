@@ -58,6 +58,8 @@ pub const NOTES: u32 = WM_APP + 5;
 /// Posted to ask whether the Windows Notepad goes, and when that is done.
 pub const REMOVE: u32 = WM_APP + 6;
 pub const REMOVED: u32 = WM_APP + 7;
+/// Posted with the newest version.
+pub const UPDATE: u32 = WM_APP + 8;
 /// Posted by the thread that writes the session when it is on the disk.
 pub const SAVED: u32 = WM_APP + 3;
 /// Posted to open the files that another start of the program gave to this one.
@@ -102,6 +104,7 @@ pub enum Command {
     MoveTabLeft,
     MoveTabRight,
     Font,
+    Update,
 }
 
 impl Command {
@@ -133,6 +136,7 @@ impl Command {
             ZoomOut,
             ZoomReset,
             SetDefault,
+            Update,
             MoveTabLeft,
             MoveTabRight,
             Font,
@@ -1379,7 +1383,7 @@ impl App {
             Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
             Command::Cut | Command::Copy | Command::Paste => {}
             Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious => {}
-            Command::Font | Command::SetDefault => {}
+            Command::Font | Command::SetDefault | Command::Update => {}
         }
     }
 
@@ -1418,6 +1422,7 @@ impl App {
         rows.extend([
             None,
             row("Set as default…", "", Command::SetDefault),
+            row("Check for updates…", "", Command::Update),
             row("Exit", "Alt+F4", Command::Exit),
         ]);
         rows

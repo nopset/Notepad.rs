@@ -343,3 +343,46 @@ fn the_light_theme() {
     assert_eq!(picture[900 * 3 + 500], 0xF3F3F3);
     program.close();
 }
+
+/// Against a server of this test. Only the last one is asked, and only by the command.
+#[test]
+fn updates_are_looked_for_when_asked() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/latest", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for version in ["99.0.1", env!("CARGO_PKG_VERSION"), "0.0.1", "nonsense"] {
+            let (mut stream, _) = server.accept().unwrap();
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.read(&mut [0; 2000]);
+            let place = format!("http://127.0.0.1/releases/tag/v{version}");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {place}\r\nContent-Length: 0\r\n\r\n"
+            );
+        }
+    });
+    let folder = Folder::new("update");
+    let page = folder.0.join("data/page");
+    let program = Program::start_with(&folder, &[], &[("NOTEPAD_RS_LATEST", &address)]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(ASKED.load(Ordering::SeqCst), 0);
+    program.command(UPDATE);
+    program.command(UPDATE);
+    assert!(answer(&program, IDYES).contains("99.0.1 is available"));
+    wait_for("the page", || page.exists().then_some(()));
+    std::fs::remove_file(&page).unwrap();
+    for text in ["This is the newest", "This is the newest", "could not"] {
+        program.command(UPDATE);
+        let button = if text == "could not" { IDNO } else { IDOK };
+        assert!(answer(&program, button).contains(text));
+    }
+    assert_eq!(ASKED.load(Ordering::SeqCst), 4);
+    program.close();
+    assert!(!page.exists());
+}

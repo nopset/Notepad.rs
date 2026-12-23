@@ -99,6 +99,11 @@ pub fn message(window: HWND, text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
     answer == IDYES || answer == IDOK
 }
 
+pub fn inform(window: HWND, text: &str) {
+    let buttons = MB_OK | MB_ICONINFORMATION;
+    unsafe { MessageBoxW(Some(window), &HSTRING::from(text), w!("Notepad.rs"), buttons) };
+}
+
 /// A question where nothing is wrong.
 pub fn ask(window: HWND, text: &str) -> bool {
     let buttons = MB_YESNO | MB_ICONQUESTION;

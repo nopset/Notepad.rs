@@ -12,8 +12,8 @@ signed yet, so Windows shows a warning: **More info**, then **Run anyway**. Ther
 - Find and replace with regular expressions, zoom, word wrap, any installed font and weight, light and dark theme.
 - Keeps the encoding and the line endings of each file.
 - On the first start, offers to open the notes of the Windows 11 Notepad. It only reads them.
-- Has no syntax highlighting, formatting, accounts, AI, telemetry or network access, and no screen reader support for the
-  text yet.
+- Goes online only for **Check for updates…** in the menu, which asks GitHub for the newest version. Never on its own.
+- Has no syntax highlighting, formatting, accounts, AI or telemetry, and no screen reader support for the text yet.
 
 ## In place of Notepad
 

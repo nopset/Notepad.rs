@@ -45,6 +45,7 @@ pub const ZOOM_OUT: usize = 122;
 pub const MOVE_TAB_LEFT: usize = 125;
 pub const MOVE_TAB_RIGHT: usize = 126;
 pub const FONT: usize = 127;
+pub const UPDATE: usize = 128;
 
 pub static DESKTOP: OnceLock<usize> = OnceLock::new();
 

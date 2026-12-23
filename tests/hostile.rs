@@ -110,7 +110,7 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
             9 => {
                 program.send(WM_TIMER, random.below(6), 0);
                 // The messages of the program itself, and one to change the scale.
-                let own = [1, 2, 3, 4, 5, 7][random.below(6)];
+                let own = [1, 2, 3, 4, 5, 7, 8][random.below(7)];
                 let w = if own == 7 {
                     0
                 } else {

@@ -9,6 +9,7 @@ mod paint;
 mod panel;
 mod register;
 mod system;
+mod update;
 
 use app::{App, Command, Part};
 use instead::Waiting;
@@ -386,6 +387,7 @@ fn command(window: HWND, command: Command) {
         Command::Find => panel::open(window, false),
         Command::Replace => panel::open(window, true),
         Command::Font => fonts::open(window),
+        Command::Update => update::look(window),
         Command::FindNext | Command::FindPrevious => {
             let step = if command == Command::FindNext {
                 Step::Next
@@ -802,6 +804,10 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             app::REMOVE => {
                 instead::remove_notepad(window);
+                Some(0)
+            }
+            app::UPDATE => {
+                update::tell(window, w.0);
                 Some(0)
             }
             app::REMOVED => {
