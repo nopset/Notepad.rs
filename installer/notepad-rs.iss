@@ -1,4 +1,6 @@
-﻿; Inno Setup. Installs for the user alone, without administrator rights.
+﻿; Inno Setup. The program takes the place of the Windows Notepad, which is a setting for the whole
+; computer: it needs an administrator, and a folder where no other program can change the file.
+; With /CURRENTUSER it installs for one user, without rights and without taking that place.
 ; iscc /DVersion=0.1.0 installer\notepad-rs.iss
 
 #ifndef Version
@@ -10,23 +12,25 @@
 
 [Setup]
 AppId={{6C0B7F0E-3B7D-4E59-9C57-5B0B2B7A4E11}
-AppName=notepad.rs
+AppName=Notepad.rs
 AppVersion={#Version}
-AppVerName=notepad.rs {#Version}
+AppVerName=Notepad.rs {#Version}
 AppPublisher=nopset
 VersionInfoVersion={#Version}
-DefaultDirName={localappdata}\Programs\notepad.rs
+DefaultDirName={autopf}\notepad.rs
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
+UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 LicenseFile=..\LICENSE
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\notepad-rs.exe
-UninstallDisplayName=notepad.rs
+UninstallDisplayName=Notepad.rs
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
@@ -40,16 +44,21 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [CustomMessages]
-en.OpenWith=Show notepad.rs in "Open with" for text files
-pt.OpenWith=Mostrar o notepad.rs em "Abrir com" nos arquivos de texto
-en.RemoveNotes=Also delete the unsaved notes and the settings of notepad.rs?%n%nFiles that you saved are not touched.
-pt.RemoveNotes=Apagar também as notas não salvas e as configurações do notepad.rs?%n%nOs arquivos que você salvou não são alterados.
+en.Replace=Replace the Windows Notepad (whatever starts "notepad" opens Notepad.rs)
+pt.Replace=Substituir o Bloco de Notas do Windows (tudo o que inicia "notepad" abre o Notepad.rs)
+en.Remove=Remove the Microsoft Notepad, after opening its notes here
+pt.Remove=Remover o Bloco de Notas da Microsoft, depois de abrir as notas dele aqui
+en.Default=Choose Notepad.rs as the default app for text files, in the Windows settings
+pt.Default=Escolher o Notepad.rs como aplicativo padrão para arquivos de texto, nas Configurações do Windows
+en.RemoveNotes=Also delete the unsaved notes and the settings of Notepad.rs?%n%nFiles that you saved are not touched.
+pt.RemoveNotes=Apagar também as notas não salvas e as configurações do Notepad.rs?%n%nOs arquivos que você salvou não são alterados.
 
-en.IsOpen=notepad.rs is open. Close it to go on.
-pt.IsOpen=O notepad.rs está aberto. Feche-o para continuar.
+en.IsOpen=Notepad.rs is open. Close it to go on.
+pt.IsOpen=O Notepad.rs está aberto. Feche-o para continuar.
 
 [Tasks]
-Name: "openwith"; Description: "{cm:OpenWith}"
+Name: "replace"; Description: "{cm:Replace}"; Check: IsAdminInstallMode
+Name: "remove"; Description: "{cm:Remove}"; Flags: unchecked; Check: HasNotepad
 Name: "desktop"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
@@ -58,17 +67,27 @@ Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreve
 Source: "..\target\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\notepad.rs"; Filename: "{app}\notepad-rs.exe"
-Name: "{autodesktop}\notepad.rs"; Filename: "{app}\notepad-rs.exe"; Tasks: desktop
+Name: "{autoprograms}\Notepad.rs"; Filename: "{app}\notepad-rs.exe"
+Name: "{autodesktop}\Notepad.rs"; Filename: "{app}\notepad-rs.exe"; Tasks: desktop
 
 [Run]
-Filename: "{app}\notepad-rs.exe"; Parameters: "--register"; Tasks: openwith; Flags: runhidden
-Filename: "{app}\notepad-rs.exe"; Description: "{cm:LaunchProgram,notepad.rs}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\notepad-rs.exe"; Parameters: "--register"; Flags: runasoriginaluser
+Filename: "{app}\notepad-rs.exe"; Parameters: "--replace"; Tasks: replace
+Filename: "{app}\notepad-rs.exe"; Parameters: "--restore"; Tasks: not replace; Check: IsAdminInstallMode
+Filename: "{app}\notepad-rs.exe"; Description: "{cm:LaunchProgram,Notepad.rs}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not remove
+Filename: "{app}\notepad-rs.exe"; Parameters: "--remove-notepad"; Description: "{cm:LaunchProgram,Notepad.rs}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: remove
+Filename: "{app}\notepad-rs.exe"; Parameters: "--default"; Description: "{cm:Default}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{app}\notepad-rs.exe"; Parameters: "--unregister"; Flags: runhidden; RunOnceId: "unregister"
+Filename: "{app}\notepad-rs.exe"; Parameters: "--restore"; RunOnceId: "restore"; Check: IsAdminInstallMode
+Filename: "{app}\notepad-rs.exe"; Parameters: "--unregister"; RunOnceId: "unregister"
 
 [Code]
+function HasNotepad: Boolean;
+begin
+  Result := DirExists(ExpandConstant('{localappdata}\Packages\Microsoft.WindowsNotepad_8wekyb3d8bbwe'));
+end;
+
 // Windows does not let anyone write to a program that runs.
 function IsOpen: Boolean;
 var

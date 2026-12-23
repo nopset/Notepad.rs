@@ -72,7 +72,7 @@ fn main() {
         assert!(!texts.is_empty(), "{title} has no text of its license");
         notices.entry(texts.join("\n\n")).or_default().push(title);
     }
-    println!("notepad.rs contains the libraries below, and the standard library of Rust");
+    println!("Notepad.rs contains the libraries below, and the standard library of Rust");
     println!("(MIT OR Apache-2.0, The Rust Project Contributors).");
     for (text, titles) in notices {
         println!("\n{}\n{}\n\n{text}", "=".repeat(80), titles.join("\n"));

@@ -713,7 +713,7 @@ fn screen() {
     programs.insert(
         0,
         Tested {
-            name: "notepad.rs".into(),
+            name: "Notepad.rs".into(),
             path: env!("CARGO_BIN_EXE_notepad-rs").into(),
             state: Some(place.join("data")),
             processes: env!("CARGO_BIN_EXE_notepad-rs").to_lowercase(),

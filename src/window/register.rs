@@ -11,8 +11,15 @@ use windows::{
 };
 
 const TYPES: [&str; 8] = [".txt", ".text", ".log", ".md", ".ini", ".inf", ".cfg", ".conf"];
-/// The name of the kind of file, which every type above points to.
+/// The name of the kind of file, which the types above point to.
 const KIND: &str = "notepad.rs.text";
+/// The types that have another picture in Windows.
+const SETTINGS: [&str; 2] = [".ini", ".inf"];
+const SETTINGS_KIND: &str = "notepad.rs.settings";
+
+fn kind_of(kind: &str) -> &'static str {
+    if SETTINGS.contains(&kind) { SETTINGS_KIND } else { KIND }
+}
 
 struct Value {
     key: String,
@@ -26,17 +33,9 @@ fn values(program: &str) -> Vec<Value> {
         name,
         text: text.to_owned(),
     };
-    let kind = format!("Classes\\{KIND}");
     let about = "notepad.rs\\Capabilities";
     let mut values = vec![
-        value(kind.clone(), "", "Text file"),
-        value(format!("{kind}\\DefaultIcon"), "", &format!("\"{program}\",0")),
-        value(
-            format!("{kind}\\shell\\open\\command"),
-            "",
-            &format!("\"{program}\" \"%1\""),
-        ),
-        value(about.to_owned(), "ApplicationName", "notepad.rs"),
+        value(about.to_owned(), "ApplicationName", "Notepad.rs"),
         value(about.to_owned(), "ApplicationDescription", "Plain text editor"),
         value(about.to_owned(), "ApplicationIcon", &format!("\"{program}\",0")),
         value(
@@ -45,14 +44,24 @@ fn values(program: &str) -> Vec<Value> {
             "Software\\notepad.rs\\Capabilities",
         ),
     ];
+    // Files look as they do in Windows. The picture of the program is for the program.
+    let system = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
+    for (kind, name, picture) in [(KIND, "Text file", 102), (SETTINGS_KIND, "Configuration settings", 69)] {
+        let key = format!("Classes\\{kind}");
+        let icon = format!("{system}\\System32\\imageres.dll,-{picture}");
+        let open = format!("\"{program}\" \"%1\"");
+        values.push(value(key.clone(), "", name));
+        values.push(value(format!("{key}\\DefaultIcon"), "", &icon));
+        values.push(value(format!("{key}\\shell\\open\\command"), "", &open));
+    }
     for kind in TYPES {
         values.push(Value {
             key: format!("{about}\\FileAssociations"),
             name: kind,
-            text: KIND.to_owned(),
+            text: kind_of(kind).to_owned(),
         });
         // In the list of "Open with".
-        values.push(value(format!("Classes\\{kind}\\OpenWithProgids"), KIND, ""));
+        values.push(value(format!("Classes\\{kind}\\OpenWithProgids"), kind_of(kind), ""));
     }
     values
 }
@@ -82,7 +91,8 @@ fn erase(base: &str) -> Result<()> {
         ERROR_FILE_NOT_FOUND => Ok(()),
         other => other.ok(),
     };
-    for tree in [format!("Classes\\{KIND}"), "notepad.rs".to_owned()] {
+    let kinds = [KIND, SETTINGS_KIND].map(|kind| format!("Classes\\{kind}"));
+    for tree in kinds.into_iter().chain(["notepad.rs".to_owned()]) {
         let tree = HSTRING::from(format!("{base}\\{tree}"));
         missing(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &tree) })?;
     }
@@ -164,6 +174,9 @@ mod tests {
         let types = "notepad.rs\\Capabilities\\FileAssociations";
         assert_eq!(read(&base, types, ".txt").as_deref(), Some("notepad.rs.text"));
         assert!(read(&base, shared, KIND).is_some());
+        let icon = |kind: &str| read(&base, &format!("Classes\\{kind}\\DefaultIcon"), "").unwrap();
+        assert!(icon(KIND).ends_with("imageres.dll,-102") && icon(SETTINGS_KIND).ends_with("imageres.dll,-69"));
+        assert_eq!(read(&base, types, ".ini").as_deref(), Some(SETTINGS_KIND));
 
         erase(&base).unwrap();
         erase(&base).unwrap();

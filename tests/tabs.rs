@@ -12,18 +12,6 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-/// The inside of the window gets 924 pixels, which leaves 648 for the tabs.
-fn wide(program: Program) -> Program {
-    let mut area = RECT::default();
-    unsafe {
-        GetWindowRect(program.window, &mut area).unwrap();
-        let (width, height) = (area.right - area.left + 24, area.bottom - area.top);
-        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        SetWindowPos(program.window, None, 0, 0, width, height, flags).unwrap();
-    }
-    program
-}
-
 /// A program with files named a, b, c… in as many tabs.
 fn start(folder: &Folder, count: usize) -> Program {
     let names = ('a'..='z').take(count);
@@ -31,7 +19,7 @@ fn start(folder: &Folder, count: usize) -> Program {
         .map(|name| folder.file(&name.to_string(), name.to_string().as_bytes()))
         .collect();
     let files: Vec<&Path> = files.iter().map(|file| file.as_path()).collect();
-    wide(Program::start(folder, &files))
+    Program::start(folder, &files)
 }
 
 /// The names of the tabs, with the active one as a capital letter.
@@ -49,7 +37,7 @@ fn close(folder: &Folder, program: Program) -> String {
 }
 
 fn active(program: &Program) -> String {
-    title(program).replace(" - notepad.rs", "")
+    title(program).replace(" - Notepad.rs", "")
 }
 
 /// Tabs take a moment to get to their places.
@@ -58,9 +46,9 @@ fn still(program: &Program, when: &str) {
     program.check_picture(when);
 }
 
-/// Four tabs are 162 pixels wide, and the first one starts at 72.
+/// Four tabs are 162 pixels wide, and the first one starts at 48.
 fn tab(n: i32) -> (i32, i32) {
-    (72 + n * 162 + 50, 25)
+    (48 + n * 162 + 50, 25)
 }
 
 #[test]
@@ -85,7 +73,7 @@ fn the_mouse_sorts_tabs() {
     assert_eq!(close(&folder, program), "dcaB");
 
     // The order comes back, and less than half of a tab changes nothing.
-    let program = wide(Program::start(&folder, &[]));
+    let program = Program::start(&folder, &[]);
     program.drag(tab(0), (tab(0).0 + 78, 25));
     program.drag(tab(3), (tab(3).0 - 78, 25));
     program.drag(tab(1), (tab(1).0 + 84, 25));
@@ -135,16 +123,16 @@ fn moving_a_tab_may_end_early() {
     program.command(CLOSE_TAB);
     after("closing it");
     // b, a, c, in tabs of 170 pixels.
-    program.hold((84, 25), (274, 25));
-    program.mouse(WM_MBUTTONUP, 84, 25);
+    program.hold((60, 25), (250, 25));
+    program.mouse(WM_MBUTTONUP, 60, 25);
     after("closing another one");
     // b, c
-    program.hold((84, 25), (274, 25));
+    program.hold((60, 25), (250, 25));
     let more = folder.file("e", b"e");
     give(&folder, &[&more]);
     wait_for("the file", || (active(&program) == "e").then_some(()));
     after("a file that comes");
-    program.hold((84, 25), (274, 25));
+    program.hold((60, 25), (250, 25));
     program.command(NEXT_TAB);
     after("going to another tab");
     let _ = unsafe { ShowWindow(program.window, SW_MINIMIZE) };
@@ -157,7 +145,7 @@ fn moving_a_tab_may_end_early() {
         program.command(CLOSE_TAB);
     }
     // A single one has nowhere to go.
-    program.drag((84, 25), (424, 25));
+    program.drag((60, 25), (400, 25));
     program.command(MOVE_TAB_LEFT);
     program.command(MOVE_TAB_RIGHT);
     after("a single tab");
@@ -166,11 +154,11 @@ fn moving_a_tab_may_end_early() {
     assert_eq!(folder.kept(), ["alone"]);
 }
 
-/// Twenty tabs of 120 pixels, in a bar with room for five, from 96 to 696, between two arrows.
+/// Twenty tabs of 120 pixels, in a bar with room for five, from 72 to 672, between two arrows.
 #[test]
 fn tabs_that_do_not_fit() {
-    const EARLIER: (i32, i32) = (84, 25);
-    const FIRST: (i32, i32) = (114, 25);
+    const EARLIER: (i32, i32) = (60, 25);
+    const FIRST: (i32, i32) = (90, 25);
     let folder = Folder::new("sort-many");
     let program = start(&folder, 20);
     let wheel = |pixels: i32| {
@@ -191,13 +179,13 @@ fn tabs_that_do_not_fit() {
     wheel(180);
     program.check_picture("the wheel over the tabs");
     program.save_picture("many-tabs-cut");
-    program.click(139, 25);
+    program.click(115, 25);
     assert_eq!(active(&program), "m");
-    program.click(139, 25);
+    program.click(115, 25);
     assert_eq!(active(&program), "m");
     still(&program, "a tab that was cut");
     // The other arrow, and then the first one for as long as it takes.
-    program.click(704, 25);
+    program.click(680, 25);
     program.click(FIRST.0, FIRST.1);
     assert_eq!(active(&program), "n");
     program.mouse(WM_LBUTTONDOWN, EARLIER.0, EARLIER.1);
@@ -208,20 +196,20 @@ fn tabs_that_do_not_fit() {
     assert_eq!(active(&program), "n");
     // Five are closed with the mouse in one place, while another one stays active.
     for _ in 0..5 {
-        program.click(199, 23);
+        program.click(175, 23);
     }
     assert_eq!(active(&program), "n");
     still(&program, "after closing five");
     program.click(FIRST.0, FIRST.1);
     assert_eq!(active(&program), "f");
     // At the side, the ones that are out of view come in.
-    program.hold(FIRST, (684, 25));
+    program.hold(FIRST, (660, 25));
     for _ in 0..30 {
-        program.mouse(WM_MOUSEMOVE, 694, 25);
+        program.mouse(WM_MOUSEMOVE, 670, 25);
     }
     still(&program, "past the side");
     program.save_picture("many-tabs-held");
-    program.mouse(WM_LBUTTONUP, 694, 25);
+    program.mouse(WM_LBUTTONUP, 670, 25);
     still(&program, "let go past the side");
     let names = close(&folder, program);
     assert_eq!(names.replace('F', ""), "ghijklmnopqrst");
@@ -243,7 +231,7 @@ fn tabs_in_the_smallest_window() {
     let end = width - 3 * 46 - 66 - 24;
     program.click(end - 17, 23);
     assert_eq!(active(&program), "b");
-    program.click(84, 25);
+    program.click(60, 25);
     still(&program, "the arrow");
     program.click(end - 40, 25);
     assert_eq!(active(&program), "a");
@@ -254,14 +242,14 @@ fn tabs_in_the_smallest_window() {
 /// What a list of names would do, against what the program does.
 fn sorted_as_a_list(seed: u32) {
     let folder = Folder::new(&format!("sort-random-{seed}"));
-    let program = wide(Program::start(&folder, &[]));
+    let program = Program::start(&folder, &[]);
     program.text("0");
     let (mut names, mut active, mut next) = (vec!["0".to_owned()], 0, 1);
     let mut random = Random(seed);
     for step in 0..120 {
         let count = names.len();
         let width = (648 / count as i32).min(170);
-        let place = |n: usize| (72 + n as i32 * width + width / 3, 25);
+        let place = |n: usize| (48 + n as i32 * width + width / 3, 25);
         match random.below(8) {
             // The ones that fit, as the place of the others depends on what was in view before.
             0 | 1 if count < 5 => {

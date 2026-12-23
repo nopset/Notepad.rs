@@ -5,7 +5,7 @@ mod common;
 
 use notepad_rs::{
     format::{Encoding, LineEnding},
-    notepad::notes,
+    notepad::{notes, read},
 };
 use std::{
     fs,
@@ -159,7 +159,10 @@ fn damaged_notes_are_left_out() {
     let good = ["text", "text more", "Text more"];
     let check = |bytes: Vec<u8>| {
         let state = state(&folder, &[(1, bytes)], &[1]);
-        for note in notes(&state) {
+        let (found, unread) = read(&state);
+        // A cut between two changes cannot be seen, and any other counts as unread.
+        assert!(unread > 0 || found.len() == 1);
+        for note in found {
             assert!(good.contains(&note.text.as_deref().unwrap()), "{note:?}");
         }
     };
@@ -219,7 +222,7 @@ mod window {
         program.save_picture("imported");
         // The file changed after the note did, so saving asks before it writes over it.
         program.command(NEXT_TAB);
-        assert_eq!(title(&program), "first note - notepad.rs");
+        assert_eq!(title(&program), "first note - Notepad.rs");
         program.command(NEXT_TAB);
         program.post(WM_COMMAND, SAVE, 0);
         assert!(answer(&program, IDNO).contains("changed by another program"));
@@ -265,6 +268,66 @@ mod window {
             .into_iter()
             .map(|tab| tab.name)
             .collect();
-        assert_eq!(names, ["changed.txt", "saved.txt", "first note"]);
+        // Its other text is a note of its own.
+        assert_eq!(names, ["changed.txt", "saved.txt", "first note", "changed.txt"]);
+        assert_eq!(folder.kept(), ["after", "first note\r\nmore"]);
+    }
+
+    /// The Windows Notepad only goes when all of its notes are on the disk here.
+    #[test]
+    fn notes_are_safe_before_notepad_goes() {
+        let folder = Folder::new("remove");
+        let (state, _) = invented(&folder);
+        let removed = folder.0.join("data/removed");
+        let variables = [("NOTEPAD_RS_NOTES", state.to_str().unwrap())];
+        let bad = state.join(format!("TabState/{}.bin", id(9)));
+        fs::write(&bad, b"NP\0\x07").unwrap();
+        let remove = Path::new("--remove-notepad");
+        let program = Program::start_with(&folder, &[remove], &variables);
+        assert!(answer(&program, IDYES).contains("notes (4)"));
+        assert!(answer(&program, IDOK).contains("1 of its notes"));
+        fs::remove_file(&bad).unwrap();
+        // The program is open now, and gets the wish from a second one. Twice, which changes nothing.
+        for _ in 0..2 {
+            let _ = fs::remove_file(&removed);
+            launch_with(&folder, &[remove], &variables);
+            answer(&program, IDYES);
+            wait_for("the removal", || removed.exists().then_some(()));
+            assert_eq!(folder.kept(), ["after", "first note\r\nmore"]);
+        }
+        launch_with(&folder, &[remove], &variables);
+        fs::remove_file(&removed).unwrap();
+        answer(&program, IDNO);
+        program.close();
+        assert!(!removed.exists());
+        assert_eq!(Store::new(folder.0.join("data")).load().tabs.len(), 3);
+    }
+
+    /// Git and others start Notepad with a file, and wait until it ends.
+    #[test]
+    fn who_starts_notepad_waits_for_the_tab() {
+        use windows::Win32::{Foundation::*, System::Threading::WaitForSingleObject};
+        let folder = Folder::new("wait");
+        let files = [folder.file("message one.txt", b"1"), folder.file("two.txt", b"2")];
+        let program = Program::start(&folder, &[]);
+        let start = |file: &Path| {
+            let arguments = [Path::new("--notepad"), Path::new("C:\\Windows\\notepad.exe"), file];
+            launch_with(&folder, &arguments, &[]).0
+        };
+        let ended = |process: HANDLE, wait: u32| unsafe { WaitForSingleObject(process, wait) } == WAIT_OBJECT_0;
+        let one = start(&files[0]);
+        wait_for("the first", || title(&program).starts_with("message one").then_some(()));
+        let two = start(&files[1]);
+        wait_for("the second", || title(&program).starts_with("two").then_some(()));
+        // What cannot be opened keeps nobody waiting.
+        let folder_itself = start(&folder.0);
+        assert!(answer(&program, IDOK).contains("It is a folder"));
+        assert!(ended(folder_itself, 5000));
+        assert!(!ended(one, 300) && !ended(two, 0));
+        program.command(CLOSE_TAB);
+        assert!(ended(two, 5000) && !ended(one, 300));
+        // The end of the window is also the end of its tabs.
+        program.close();
+        assert!(ended(one, 5000));
     }
 }

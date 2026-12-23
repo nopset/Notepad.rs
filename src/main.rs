@@ -7,5 +7,5 @@ fn main() {
     #[cfg(windows)]
     window::run();
     #[cfg(not(windows))]
-    eprintln!("notepad.rs runs on Windows only");
+    eprintln!("Notepad.rs runs on Windows only");
 }

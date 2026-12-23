@@ -1,4 +1,4 @@
-//! The parts of notepad.rs that do not depend on the window.
+//! The parts of Notepad.rs that do not depend on the window.
 
 pub mod document;
 pub mod format;

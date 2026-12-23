@@ -3,6 +3,7 @@
 mod app;
 mod files;
 mod fonts;
+mod instead;
 mod page;
 mod paint;
 mod panel;
@@ -10,6 +11,7 @@ mod register;
 mod system;
 
 use app::{App, Command, Part};
+use instead::Waiting;
 use notepad_rs::{
     document::Kind,
     notepad::{self, Note},
@@ -130,7 +132,7 @@ pub fn run() {
     if let Err(error) = start() {
         system::message(
             HWND::default(),
-            &format!("notepad.rs could not start.\n\n{}", error.message()),
+            &format!("Notepad.rs could not start.\n\n{}", error.message()),
             MB_OK,
         );
     }
@@ -142,20 +144,39 @@ fn start() -> Result<()> {
     match first.as_deref().and_then(OsStr::to_str) {
         Some("--register") => return register::add(),
         Some("--unregister") => return register::remove(),
+        Some("--default") => return register::add().and_then(|()| register::ask_windows(HWND::default())),
+        // These two need an administrator.
+        Some("--replace") => return instead::replace(),
+        Some("--restore") => return instead::restore(),
         _ => {}
     }
-    let files: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .map(|file| std::path::absolute(&file).unwrap_or(file.into()))
-        .collect();
+    let is_first = |name: &str| first.as_deref() == Some(OsStr::new(name));
+    let (instead, remove) = (is_first("--notepad"), is_first("--remove-notepad"));
+    let files: Vec<PathBuf> = if instead {
+        instead::file().into_iter().collect()
+    } else {
+        let files = std::env::args_os().skip(if remove { 2 } else { 1 });
+        files
+            .map(|file| std::path::absolute(&file).unwrap_or(file.into()))
+            .collect()
+    };
+    let waiting = files.first().filter(|_| instead).map(|file| Waiting::new(file));
     let folder = data_folder();
     // Each data folder has its own window.
     let mut hash = DefaultHasher::new();
     folder.hash(&mut hash);
     let class = HSTRING::from(format!("notepad.rs-{:x}", hash.finish()));
     if !is_only_one(&class, &files)? {
+        let window = unsafe { FindWindowW(&class, None) }.unwrap_or_default();
+        if remove {
+            let _ = unsafe { PostMessageW(Some(window), app::REMOVE, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(Ok(waiting)) = waiting {
+            waiting.until_closed(window);
+        }
         return Ok(());
     }
+    drop(waiting);
 
     let session = Store::new(folder.clone()).load();
     unsafe {
@@ -175,7 +196,7 @@ fn start() -> Result<()> {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             &class,
-            w!("notepad.rs"),
+            w!("Notepad.rs"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -193,7 +214,11 @@ fn start() -> Result<()> {
         fit(window);
         let _ = ShowWindow(window, show);
         let _ = UpdateWindow(window);
-        look_for_notes(window);
+        if remove {
+            let _ = PostMessageW(Some(window), app::REMOVE, WPARAM(0), LPARAM(0));
+        } else {
+            look_for_notes(window);
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -215,19 +240,8 @@ fn look_for_notes(window: HWND) {
     if with(|app| app.offered) != Some(false) || system::is_elevated() {
         return;
     }
-    // A program with another data folder is a test, which has to say where to look.
-    let folder = match (
-        std::env::var_os("NOTEPAD_RS_NOTES"),
-        std::env::var_os("NOTEPAD_RS_DATA"),
-    ) {
-        (Some(folder), _) => PathBuf::from(folder),
-        (None, Some(_)) => return,
-        (None, None) => {
-            let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-                return;
-            };
-            PathBuf::from(local).join("Packages/Microsoft.WindowsNotepad_8wekyb3d8bbwe/LocalState")
-        }
+    let Some(folder) = instead::notes_folder() else {
+        return;
     };
     let (answer, notes) = channel();
     NOTES.set(Some(notes));
@@ -384,7 +398,7 @@ fn command(window: HWND, command: Command) {
         }
         Command::SetDefault => {
             if let Err(error) = register::add().and_then(|()| register::ask_windows(window)) {
-                let text = format!("notepad.rs could not be registered.\n\n{error}");
+                let text = format!("Notepad.rs could not be registered.\n\n{error}");
                 system::message(window, &text, MB_OK);
             }
         }
@@ -715,7 +729,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             WM_GETMINMAXINFO => {
                 let size = |size: u32| (size * GetDpiForWindow(window) / 96) as i32;
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: size(424),
+                    x: size(400),
                     y: size(200),
                 };
                 Some(0)
@@ -784,6 +798,17 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             app::NOTES => {
                 offer_notes(window);
+                Some(0)
+            }
+            app::REMOVE => {
+                instead::remove_notepad(window);
+                Some(0)
+            }
+            app::REMOVED => {
+                if w.0 != 0 {
+                    let text = "The Windows Notepad could not be removed. Its notes are also here now.";
+                    system::message(window, text, MB_OK);
+                }
                 Some(0)
             }
             app::SAVED => {

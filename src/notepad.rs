@@ -33,6 +33,12 @@ impl Note {
 
 /// The notes in the folder where Notepad keeps its state, in the order of its tabs.
 pub fn notes(state: &Path) -> Vec<Note> {
+    read(state).0
+}
+
+/// The notes, and how many files there are that could not be read, or not all of them.
+pub fn read(state: &Path) -> (Vec<Note>, usize) {
+    let mut unread = 0;
     let order = order(&state.join("WindowState"));
     let mut found = Vec::new();
     for entry in fs::read_dir(state.join("TabState")).into_iter().flatten().flatten() {
@@ -44,7 +50,12 @@ pub fn notes(state: &Path) -> Vec<Note> {
         }
         let place = order.iter().position(|tab| tab.eq_ignore_ascii_case(id));
         let changed = entry.metadata().and_then(|data| data.modified());
-        let note = fs::read(&path).ok().and_then(|bytes| note(&bytes));
+        let bytes = fs::read(&path).ok();
+        let Some((note, whole)) = bytes.as_ref().and_then(|bytes| note(bytes)) else {
+            unread += 1;
+            continue;
+        };
+        unread += usize::from(!whole);
         // Without a tab, only text that is nowhere else counts.
         if let Some(note) = note.filter(|note| place.is_some() || note.text.is_some()) {
             let place = place.unwrap_or(usize::MAX);
@@ -52,7 +63,7 @@ pub fn notes(state: &Path) -> Vec<Note> {
         }
     }
     found.sort_by_key(|(place, changed, _)| (*place, *changed));
-    found.into_iter().map(|(.., note)| note).collect()
+    (found.into_iter().map(|(.., note)| note).collect(), unread)
 }
 
 struct Reader<'a> {
@@ -122,8 +133,9 @@ fn checksum(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, next)
 }
 
-/// None for an empty note, and for what is not a whole one.
-fn note(bytes: &[u8]) -> Option<Note> {
+/// The note, unless it is empty, and whether nothing is left after it that cannot be read. None for
+/// what is not a note.
+fn note(bytes: &[u8]) -> Option<(Option<Note>, bool)> {
     let mut from = Reader::new(bytes)?;
     from.number()?;
     let start = from.at;
@@ -173,20 +185,23 @@ fn note(bytes: &[u8]) -> Option<Note> {
         return None;
     }
     // What was typed since then. The last change may be half written.
+    let mut read = from.at;
     while let Some((at, gone, new)) = change(&mut from) {
         let Some(end) = at.checked_add(gone).filter(|end| *end <= units.len()) else {
             break;
         };
         units.splice(at..end, new);
         unsaved = true;
+        read = from.at;
     }
+    let whole = read == bytes.len();
     let text = String::from_utf16_lossy(&units);
     if note.path.is_empty() {
         if text.trim().is_empty() {
-            return None;
+            return Some((None, whole));
         }
     } else if !unsaved {
-        return Some(note);
+        return Some((Some(note), whole));
     }
     // In the window of Notepad lines end in \r.
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -194,7 +209,7 @@ fn note(bytes: &[u8]) -> Option<Note> {
         LineEnding::Lf => text,
         other => text.replace('\n', other.as_str()),
     });
-    Some(note)
+    Some((Some(note), whole))
 }
 
 fn change(from: &mut Reader) -> Option<(usize, usize, Vec<u16>)> {

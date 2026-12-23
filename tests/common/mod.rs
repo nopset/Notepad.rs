@@ -660,7 +660,9 @@ fn is_rounding(one: &[u32], other: &[u32], wrong: &[usize], row: usize) -> (bool
     let together = wrong.iter().take(2000).map(|n| around(*n));
     let (far, together) = (most.max().unwrap_or(0), together.max().unwrap_or(0));
     let faint = far <= 64 && together <= 40 || far <= 80 && together <= 12;
-    (wrong.len() <= one.len() / 500 && faint, far, together)
+    // With a new font size it may be the whole page.
+    let most = one.len() / if far <= 32 { 50 } else { 500 };
+    (wrong.len() <= most && faint, far, together)
 }
 
 impl Drop for Program {

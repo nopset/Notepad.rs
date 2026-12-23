@@ -92,7 +92,7 @@ pub fn message(window: HWND, text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
         MessageBoxW(
             Some(window),
             &HSTRING::from(text),
-            w!("notepad.rs"),
+            w!("Notepad.rs"),
             buttons | MB_ICONWARNING,
         )
     };
@@ -102,7 +102,7 @@ pub fn message(window: HWND, text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
 /// A question where nothing is wrong.
 pub fn ask(window: HWND, text: &str) -> bool {
     let buttons = MB_YESNO | MB_ICONQUESTION;
-    unsafe { MessageBoxW(Some(window), &HSTRING::from(text), w!("notepad.rs"), buttons) == IDYES }
+    unsafe { MessageBoxW(Some(window), &HSTRING::from(text), w!("Notepad.rs"), buttons) == IDYES }
 }
 
 const FILTERS: [COMDLG_FILTERSPEC; 2] = [

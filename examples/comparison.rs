@@ -4,7 +4,7 @@
 use std::{fmt::Write, fs};
 
 const PROGRAMS: [&str; 6] = [
-    "notepad.rs",
+    "Notepad.rs",
     "Windows 11 Notepad",
     "Classic Notepad",
     "Notepad4",

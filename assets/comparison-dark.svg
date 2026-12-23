@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="500" viewBox="0 0 880 500" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14">
 <text x="0" y="17" fill="#ececec" font-size="17" font-weight="600">Time to open</text>
 <text x="0" y="37" fill="#a3a3a3" font-size="13">milliseconds until the window shows</text>
-<text x="156" y="69" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<text x="156" y="69" fill="#ececec" font-weight="600" text-anchor="end">Notepad.rs</text>
 <path fill="#e8743f" d="M166 57h15.9a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-15.9z"/>
 <text x="193.9" y="69" fill="#ececec" font-weight="600">31</text>
 <text x="156" y="96" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
@@ -22,7 +22,7 @@
 <path stroke="#474747" d="M166.5 52V214"/>
 <text x="460" y="17" fill="#ececec" font-size="17" font-weight="600">Time to open 100 MB</text>
 <text x="460" y="37" fill="#a3a3a3" font-size="13">milliseconds until the end of the file shows</text>
-<text x="616" y="69" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<text x="616" y="69" fill="#ececec" font-weight="600" text-anchor="end">Notepad.rs</text>
 <path fill="#e8743f" d="M626 57h11.8a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-11.8z"/>
 <text x="649.8" y="69" fill="#ececec" font-weight="600">305</text>
 <text x="616" y="96" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
@@ -43,7 +43,7 @@
 <path stroke="#474747" d="M626.5 52V214"/>
 <text x="0" y="267" fill="#ececec" font-size="17" font-weight="600">Memory</text>
 <text x="0" y="287" fill="#a3a3a3" font-size="13">MB with an empty window</text>
-<text x="156" y="319" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<text x="156" y="319" fill="#ececec" font-weight="600" text-anchor="end">Notepad.rs</text>
 <path fill="#e8743f" d="M166 307h1.9a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-1.9z"/>
 <text x="179.9" y="319" fill="#ececec" font-weight="600">3</text>
 <text x="156" y="346" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>
@@ -64,7 +64,7 @@
 <path stroke="#474747" d="M166.5 302V464"/>
 <text x="460" y="267" fill="#ececec" font-size="17" font-weight="600">Memory with 100 MB open</text>
 <text x="460" y="287" fill="#a3a3a3" font-size="13">MB with the file in the window</text>
-<text x="616" y="319" fill="#ececec" font-weight="600" text-anchor="end">notepad.rs</text>
+<text x="616" y="319" fill="#ececec" font-weight="600" text-anchor="end">Notepad.rs</text>
 <path fill="#e8743f" d="M626 307h30.3a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-30.3z"/>
 <text x="668.3" y="319" fill="#ececec" font-weight="600">118</text>
 <text x="616" y="346" fill="#a3a3a3" font-weight="400" text-anchor="end">Windows 11 Notepad</text>

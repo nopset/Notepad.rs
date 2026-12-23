@@ -11,8 +11,8 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("assets/icon.ico")
         .set_manifest_file("assets/app.manifest")
-        .set("ProductName", "notepad.rs")
-        .set("FileDescription", "notepad.rs")
+        .set("ProductName", "Notepad.rs")
+        .set("FileDescription", "Notepad.rs")
         .compile()
         .expect("the icon could not be added");
 }

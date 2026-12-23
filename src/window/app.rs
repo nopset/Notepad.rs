@@ -6,6 +6,7 @@
 mod search;
 
 use super::{
+    instead,
     page::{Page, Shown, View},
     paint::{self, Canvas, DARK, Icon, LIGHT, Letters, Theme, rect},
     system::{self, Row, State},
@@ -54,6 +55,9 @@ pub const ANSWER: u32 = WM_APP + 1;
 pub const RESCALE: u32 = WM_APP + 2;
 /// Posted by the thread that looks for the notes of the Windows Notepad.
 pub const NOTES: u32 = WM_APP + 5;
+/// Posted to ask whether the Windows Notepad goes, and when that is done.
+pub const REMOVE: u32 = WM_APP + 6;
+pub const REMOVED: u32 = WM_APP + 7;
 /// Posted by the thread that writes the session when it is on the disk.
 pub const SAVED: u32 = WM_APP + 3;
 /// Posted to open the files that another start of the program gave to this one.
@@ -62,8 +66,8 @@ pub const GIVEN: u32 = WM_APP + 4;
 const CLOSED: usize = 20;
 /// In percent.
 const ZOOM: (u32, u32, u32) = (50, 100, 500);
-/// The width of the button of the menu, with the icon and the three lines.
-const MENU: i32 = 66;
+/// The width of the button of the menu, which is the icon.
+const MENU: i32 = 42;
 /// How long a tab takes to get to its place, in seconds.
 const SLIDING: f32 = 0.13;
 
@@ -859,18 +863,14 @@ impl App {
                 (area.top + area.bottom) as f32 / 2.0,
             )
         };
-        button(Part::Menu, rect(0, 0, self.px(MENU), height), theme.hover);
+        let (x, y) = button(Part::Menu, rect(0, 0, self.px(MENU), height), theme.hover);
         if let Some(icon) = &self.icon {
-            canvas.icon(self.px(12), (height - icon.size) / 2, icon);
-        }
-        let (x, y) = (unit(48.0), height as f32 / 2.0);
-        for row in [-3.5, 0.0, 3.5] {
-            canvas.line(
-                (x - unit(6.0), y + unit(row)),
-                (x + unit(6.0), y + unit(row)),
-                line,
-                theme.ink,
-            );
+            canvas.icon((self.px(MENU) - icon.size) / 2, (height - icon.size) / 2, icon);
+        } else {
+            for row in [-3.5, 0.0, 3.5] {
+                let (left, right) = ((x - unit(6.0), y + unit(row)), (x + unit(6.0), y + unit(row)));
+                canvas.line(left, right, line, theme.ink);
+            }
         }
         if earlier.left < earlier.right {
             let (left, last) = (self.tabs_left, self.tabs_past());
@@ -1869,6 +1869,9 @@ impl App {
 
     /// Remembers a closed tab, and forgets an old one, if possible one that is safe in its file.
     fn remember(&mut self, closed: Closed) {
+        if let Some(path) = &closed.tab.path {
+            instead::tell_closed(Path::new(path));
+        }
         self.closed.push(closed);
         if self.closed.len() > CLOSED {
             let safe = self.closed.iter().position(|closed| !closed.tab.unsaved);
@@ -1877,7 +1880,7 @@ impl App {
     }
 
     fn show_title(&self) {
-        let title = HSTRING::from(format!("{} - notepad.rs", self.tabs[self.active].name));
+        let title = HSTRING::from(format!("{} - Notepad.rs", self.tabs[self.active].name));
         unsafe {
             let _ = SetWindowTextW(self.window, &title);
         }
@@ -1971,7 +1974,13 @@ impl App {
     /// Opens files in tabs and goes to the last one. The others are read when they are shown.
     /// False when there is none to go to.
     pub fn open(&mut self, paths: &[PathBuf]) -> bool {
-        let last = paths.iter().filter_map(|path| self.open_tab(path)).last();
+        let mut last = None;
+        for path in paths {
+            match self.open_tab(path) {
+                Some(tab) => last = Some(tab),
+                None => instead::tell_closed(path),
+            }
+        }
         if let Some(tab) = last {
             self.activate(tab);
         }
@@ -2027,6 +2036,17 @@ impl App {
         Some(self.tabs.len() - 1)
     }
 
+    /// Whether a tab has this text, and keeps it.
+    fn has_text(&self, text: &str) -> bool {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.is_unsaved())
+            .any(|tab| match &tab.doc {
+                Some(doc) => *doc.text() == *text,
+                None => self.store.text(tab.record.id).is_ok_and(|kept| kept == *text),
+            })
+    }
+
     /// The answer to the offer, which is not made again. The notes come after the tabs that are
     /// already there.
     pub fn import(&mut self, notes: Vec<Note>) {
@@ -2034,14 +2054,21 @@ impl App {
         self.end_drag();
         let mut first = None;
         for note in notes {
-            let path = (!note.path.is_empty()).then(|| PathBuf::from(&note.path));
-            if path.as_ref().is_some_and(|path| self.find(path).is_some()) {
+            let mut path = (!note.path.is_empty()).then(|| PathBuf::from(&note.path));
+            if note.text.as_ref().is_some_and(|text| self.has_text(text)) {
                 continue;
             }
             let name = match &path {
                 Some(path) => file_name(path),
                 None => note.title().unwrap_or("Untitled".into()),
             };
+            if path.as_ref().is_some_and(|path| self.find(path).is_some()) {
+                if note.text.is_none() {
+                    continue;
+                }
+                // Another text for a file that is open here already becomes a note.
+                path = None;
+            }
             let Some(text) = note.text else {
                 // All of it is in the file, if that is still there.
                 if let Some(tab) = path.filter(|path| path.is_file()).and_then(|path| self.open_tab(&path)) {
