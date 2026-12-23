@@ -79,3 +79,7 @@ cargo test
 Besides the expected use, the tests compare random edits with a simple model, and send random input, damaged files and
 sessions, and messages from other programs to the window, also with little memory left. The windows open on a desktop
 that is not shown.
+
+## License
+
+[GPL-3.0](LICENSE). Copyright (C) 2026 nopset.
