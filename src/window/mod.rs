@@ -2,6 +2,7 @@
 
 mod app;
 mod files;
+mod fonts;
 mod page;
 mod paint;
 mod panel;
@@ -196,6 +197,7 @@ fn start() -> Result<()> {
         }
         // DirectWrite has to go while its library is still loaded.
         panel::release();
+        fonts::release();
         drop(APP.with(|state| state.borrow_mut().take()));
         paint::release();
     }
@@ -269,6 +271,8 @@ fn shortcut(key: VIRTUAL_KEY, shift: bool) -> Option<Command> {
         (VK_T, true) => Command::Reopen,
         (VK_TAB, false) => Command::NextTab,
         (VK_TAB, true) => Command::PreviousTab,
+        (VK_PRIOR, true) => Command::MoveTabLeft,
+        (VK_NEXT, true) => Command::MoveTabRight,
         (VK_Z, false) => Command::Undo,
         (VK_Y, false) | (VK_Z, true) => Command::Redo,
         (VK_X, false) => Command::Cut,
@@ -312,6 +316,7 @@ fn command(window: HWND, command: Command) {
         }
         Command::Find => panel::open(window, false),
         Command::Replace => panel::open(window, true),
+        Command::Font => fonts::open(window),
         Command::FindNext | Command::FindPrevious => {
             let step = if command == Command::FindNext {
                 Step::Next
@@ -350,7 +355,11 @@ fn key(window: HWND, key: VIRTUAL_KEY) -> bool {
         (VK_DELETE, true, false) => command(window, Command::Cut),
         (VK_F3, false, _) => command(window, Command::FindNext),
         (VK_F3, true, _) => command(window, Command::FindPrevious),
-        (VK_ESCAPE, ..) => panel::close(window),
+        (VK_ESCAPE, ..) => {
+            if with(|app| app.put_back()) != Some(true) {
+                panel::close(window);
+            }
+        }
         _ => return with(|app| app.key(key, ctrl && !alt, shift)).unwrap_or(false),
     }
     true
@@ -370,7 +379,12 @@ fn part_at(window: HWND, l: LPARAM) -> Part {
 
 fn rescale(dpi: u32) {
     with(|app| app.rescale(dpi));
+    place_panels();
+}
+
+fn place_panels() {
     panel::place();
+    fonts::place();
 }
 
 fn watch_mouse(window: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
@@ -505,6 +519,8 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 with(|app| {
                     if let Part::Tab(tab) | Part::CloseTab(tab) = app.part_at(low(l.0), high(l.0)) {
                         app.close(tab);
+                        let part = app.part_at(low(l.0), high(l.0));
+                        app.hover(part);
                     }
                 });
                 Some(0)
@@ -532,11 +548,19 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             WM_MOUSEWHEEL => {
                 let (delta, keys) = (high(w.0 as isize), w.0 as u32);
+                use Part::*;
+                let over_tabs = matches!(part_at(window, l), Tab(_) | CloseTab(_) | Earlier | Later | Add);
                 with(|app| match (keys & MK_CONTROL_BIT != 0, keys & MK_SHIFT_BIT != 0) {
                     (true, _) => app.wheel_zoom(delta),
+                    _ if over_tabs && app.wheel_tabs(delta) => {}
                     (_, true) => app.wheel_across(-delta),
                     _ => app.wheel(delta),
                 });
+                if over_tabs && with(|app| app.is_dragging()) == Some(false) {
+                    // Another tab may be under the mouse now.
+                    let part = part_at(window, l);
+                    with(|app| app.hover(part));
+                }
                 Some(0)
             }
             WM_MOUSEHWHEEL => {
@@ -606,11 +630,14 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                     app::BLINK => app.blink(),
                     app::KEEP => app.keep(),
                     app::COUNT => app.count_matches(),
+                    app::SLIDE => app.slide_on(),
+                    app::REPEAT => app.repeat(120),
                     _ => {
+                        // Not while Windows asks for a password, on a screen of its own.
                         let mut at = POINT::default();
-                        let _ = GetCursorPos(&mut at);
-                        let _ = ScreenToClient(window, &mut at);
-                        app.mouse_drag(at.x, at.y);
+                        if GetCursorPos(&mut at).is_ok() && ScreenToClient(window, &mut at).as_bool() {
+                            app.mouse_drag(at.x, at.y);
+                        }
                     }
                 });
                 Some(0)
@@ -626,14 +653,14 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                     with(|app| app.minimized());
                 } else {
                     with(|app| app.resize(low(l.0), high(l.0)));
-                    panel::place();
+                    place_panels();
                 }
                 Some(0)
             }
             WM_GETMINMAXINFO => {
                 let size = |size: u32| (size * GetDpiForWindow(window) / 96) as i32;
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: size(360),
+                    x: size(400),
                     y: size(200),
                 };
                 Some(0)
@@ -651,10 +678,14 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 rescale(w.0 as u32);
                 Some(0)
             }
+            WM_FONTCHANGE => {
+                fonts::changed();
+                None
+            }
             // The theme, or how letters are drawn.
             WM_SETTINGCHANGE => {
                 with(|app| app.look_changed());
-                panel::place();
+                place_panels();
                 None
             }
             WM_DROPFILES => {

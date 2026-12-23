@@ -1,12 +1,15 @@
 //! Where each character is in the window. Only the lines in view have a layout, so moving through
 //! a long file costs the same as moving through a short one.
 
+use super::paint::Letters;
 use notepad_rs::document::Document;
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 use windows::{Win32::Graphics::DirectWrite::*, core::*};
 
 /// Lines longer than this are laid out in parts, one below the other.
 const PIECE: usize = 4096;
+/// More pixels than the rows of a piece have.
+const ENOUGH: f32 = 1e6;
 
 /// A line, or a part of a very long one.
 pub type Place = (usize, usize);
@@ -23,14 +26,14 @@ pub struct Piece {
     width: i32,
     /// Only when some characters are two UTF-16 units, as emoji are.
     text: Option<String>,
-    /// Its ink may go over the rows above and below.
+    /// Its ink may go far over other rows, also over its own ones.
     pub tall: bool,
     /// How far the ink goes above the piece and below it.
     pub over: (i32, i32),
 }
 
-/// Whether the ink of a character may leave its row, as the one of marks that go one over the
-/// other. All characters were measured, with rows of the height that is used here.
+/// Whether the ink of a character may go far from its row, as the one of marks that go one over the
+/// other. All characters were measured, in the usual font and the ones that Windows adds to it.
 fn may_be_tall(unit: u16) -> bool {
     !matches!(unit,
         // Latin, Greek, Cyrillic, Armenian, Korean,
@@ -112,7 +115,7 @@ pub struct View {
 
 pub struct Page {
     pub write: IDWriteFactory,
-    pub format: IDWriteTextFormat,
+    pub letters: Letters,
     pub row: i32,
     pub width: i32,
     pub height: i32,
@@ -125,11 +128,11 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new(write: IDWriteFactory, format: IDWriteTextFormat, row: i32, wrap: bool) -> Self {
+    pub fn new(write: IDWriteFactory, letters: Letters, wrap: bool) -> Self {
         let mut page = Self {
             write,
-            format,
-            row,
+            row: letters.row,
+            letters,
             width: 1,
             height: 1,
             lead: 0,
@@ -141,8 +144,8 @@ impl Page {
         page
     }
 
-    pub fn set_font(&mut self, format: IDWriteTextFormat, row: i32) {
-        (self.format, self.row) = (format, row);
+    pub fn set_letters(&mut self, letters: Letters) {
+        (self.row, self.letters) = (letters.row, letters);
         self.set_wrap(self.wrap);
     }
 
@@ -154,7 +157,7 @@ impl Page {
             DWRITE_WORD_WRAPPING_NO_WRAP
         };
         unsafe {
-            let _ = self.format.SetWordWrapping(mode);
+            let _ = self.letters.format.SetWordWrapping(mode);
         }
         self.forget();
     }
@@ -215,25 +218,21 @@ impl Page {
         let text = doc.text().slice(start..end);
         let wide: Vec<u16> = text.chunks().flat_map(str::encode_utf16).collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
-        let layout = unsafe {
+        let (layout, ink) = unsafe {
             let layout = self
                 .write
-                .CreateTextLayout(&wide, &self.format, self.width as f32, f32::MAX);
+                .CreateTextLayout(&wide, &self.letters.format, self.width as f32, ENOUGH);
             let layout = layout.expect("DirectWrite could not lay out the text");
             let _ = layout.GetMetrics(&mut metrics);
-            layout
+            let ink = layout.GetOverhangMetrics();
+            (layout, ink)
         };
         let height = metrics.lineCount.max(1) as i32 * self.row;
-        let tall = wide.iter().any(|unit| may_be_tall(*unit));
-        let mut over = (0, 0);
-        if tall {
-            let ink = unsafe {
-                let _ = layout.SetMaxHeight(height as f32);
-                layout.GetOverhangMetrics().unwrap_or_default()
-            };
-            over = (ink.top.ceil().max(0.0) as i32, ink.bottom.ceil().max(0.0) as i32);
-            self.tall = true;
-        }
+        let over = ink.map_or((0, 0), |ink| {
+            let below = ink.bottom + ENOUGH - height as f32;
+            (ink.top.max(0.0).ceil() as i32, below.max(0.0).ceil() as i32)
+        });
+        self.tall |= over != (0, 0);
         let piece = Rc::new(Piece {
             layout,
             start: Cell::new(start),
@@ -241,7 +240,7 @@ impl Page {
             height,
             width: metrics.widthIncludingTrailingWhitespace.ceil() as i32,
             text: (wide.len() > end - start).then(|| text.to_string()),
-            tall,
+            tall: over != (0, 0) || wide.iter().any(|unit| may_be_tall(*unit)),
             over,
         });
         self.pieces.insert(place, piece.clone());
@@ -253,7 +252,7 @@ impl Page {
 
     /// About how many characters fit in a row.
     fn columns(&self) -> f64 {
-        let fit = f64::from(self.width) / (f64::from(self.row) * 0.36);
+        let fit = f64::from(self.width) / f64::from(self.letters.digit);
         if self.wrap { fit.max(1.0) } else { PIECE as f64 }
     }
 

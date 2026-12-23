@@ -65,11 +65,12 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
     let texts = ["\r\r\r", "ab", "é\r", "\t", "x y z ", &long, tall, "שלום a עולם", "\r"];
     // No dialogs, no clipboard, and nothing that registers the program.
     let commands = [
-        100, 104, 105, 106, 107, 108, 109, 113, 114, 116, 117, 118, 119, 120, 121, 122, 123, 0, 999, 65535,
+        100, 104, 105, 106, 107, 108, 109, 113, 114, 116, 117, 118, 119, 120, 121, 122, 123, 125, 126, 127, 0, 999,
+        65535,
     ];
     for step in 0..500 {
         let far = |random: &mut Random| [-30000, -1, 0, 5, 30, 300, 899, 901, 30000][random.below(9)];
-        let action = random.below(13);
+        let action = random.below(15);
         match action {
             0 | 1 => program.command(commands[random.below(commands.len())]),
             2 => {
@@ -89,7 +90,7 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
             }
             5 => {
                 let message = [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MBUTTONUP][random.below(4)];
-                program.mouse(message, 42 + random.below(860) as i32, random.below(40) as i32);
+                program.mouse(message, PAST_MENU + random.below(800) as i32, random.below(40) as i32);
             }
             6 => {
                 let delta = [1, -1, 32767, -32768, 120, -120][random.below(6)];
@@ -119,6 +120,36 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
                 );
             }
             10 => program.text(texts[random.below(texts.len())]),
+            // A tab that is taken somewhere, and often is not let go.
+            13 => {
+                let from = (PAST_MENU + random.below(700) as i32, random.below(40) as i32);
+                program.hold(from, (from.0 + random.below(900) as i32 - 450, far(&mut random)));
+                if random.below(2) == 0 {
+                    program.mouse(WM_LBUTTONUP, from.0, from.1);
+                }
+            }
+            14 => {
+                program.command(127);
+                for _ in 0..random.below(9) {
+                    // It ends by itself when another window gets the keyboard.
+                    let Some(fonts) = program.fonts() else { break };
+                    let (x, y) = (random.below(480) as isize, random.below(400) as isize);
+                    let far = [far(&mut random) as isize, y << 16 | x][random.below(2)];
+                    let (message, w) = match random.below(6) {
+                        0 => (WM_KEYDOWN, 8 + random.below(80)),
+                        1 => (WM_CHAR, [0x61, 0x63, 0x20, 0xD83D, 0xFFFF, 0][random.below(6)]),
+                        2 => (WM_MOUSEWHEEL, [0x780000, 0xFF880000, 0x7FFF0000][random.below(3)]),
+                        3 => (WM_LBUTTONDOWN, 0),
+                        4 => ([WM_LBUTTONUP, WM_MOUSELEAVE_, WM_CAPTURECHANGED][random.below(3)], 0),
+                        _ => (WM_MOUSEMOVE, 0),
+                    };
+                    // A key may be the end of it.
+                    unsafe {
+                        let _ = PostMessageW(Some(fonts), message, WPARAM(w), LPARAM(far));
+                    }
+                    program.send(WM_NULL, 0, 0);
+                }
+            }
             11 => {
                 program.command(REPLACE);
                 let [_, find, with] = program.panel();
@@ -137,8 +168,9 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
         }
         last.push(action);
         if step % 10 == 0 && !unsafe { IsIconic(program.window) }.as_bool() {
-            // A selection goes on with the mouse, also between two pictures.
+            // A selection goes on with the mouse, also between two pictures, and tabs slide.
             program.send(WM_CAPTURECHANGED, 0, 0);
+            sleep(Duration::from_millis(150));
             program.check_picture(&format!(
                 "seed {seed}, step {step}, after {:?}",
                 &last[last.len().saturating_sub(10)..]
@@ -151,6 +183,8 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
 }
 
 const WM_MOUSELEAVE_: u32 = 0x2A3;
+/// Where the button of the menu ends with the largest scale. The menu would wait for an answer.
+const PAST_MENU: i32 = 106;
 
 #[test]
 fn senseless_input_1() {

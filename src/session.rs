@@ -43,6 +43,25 @@ pub struct Tab {
     pub stamp: Option<u64>,
 }
 
+/// How the text is written. The size comes from the zoom.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Font {
+    /// Of the family, in English.
+    pub name: String,
+    /// From 1 to 999. 400 is the regular one.
+    pub weight: u16,
+}
+
+impl Default for Font {
+    fn default() -> Self {
+        Self {
+            name: "Consolas".into(),
+            weight: 400,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -57,6 +76,8 @@ pub struct Session {
     pub zoom: Option<u32>,
     /// Long lines go on past the side of the window.
     pub no_wrap: bool,
+    /// Nothing is the usual one.
+    pub font: Option<Font>,
 }
 
 pub struct Store {
@@ -256,6 +277,10 @@ mod tests {
             maximized: true,
             zoom: Some(120),
             no_wrap: true,
+            font: Some(Font {
+                name: "Yu Gothic".into(),
+                weight: 300,
+            }),
         };
         let texts = [(1, "ação\r\n😀".into()), (3, "closed".into())];
         assert_eq!(store.save(&session, &texts).unwrap(), NONE);

@@ -7,14 +7,14 @@ mod search;
 
 use super::{
     page::{Page, Shown, View},
-    paint::{self, Canvas, DARK, LIGHT, Theme, rect},
+    paint::{self, Canvas, DARK, LIGHT, Letters, Theme, rect},
     system::{self, Row, State},
 };
 use notepad_rs::{
     document::{Change, Document, Kind, Selection},
     format::Encoding,
     load::{Loaded, load},
-    session::{self, Saved, Saver, Session, Store},
+    session::{self, Font, Saved, Saver, Session, Store},
     text::Text,
 };
 use ropey::Rope;
@@ -24,13 +24,17 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::mpsc::TryRecvError,
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::{DirectWrite::*, Gdi::*},
-        UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -39,6 +43,8 @@ pub const BLINK: usize = 1;
 pub const KEEP: usize = 2;
 pub const DRAG: usize = 3;
 pub const COUNT: usize = 4;
+pub const SLIDE: usize = 5;
+pub const REPEAT: usize = 6;
 /// Posted to show the messages in `notices`.
 pub const NOTICE: u32 = WM_APP;
 /// Posted by the thread that searches when it has an answer.
@@ -53,6 +59,8 @@ pub const GIVEN: u32 = WM_APP + 4;
 const CLOSED: usize = 20;
 /// In percent.
 const ZOOM: (u32, u32, u32) = (50, 100, 500);
+/// How long a tab takes to get to its place, in seconds.
+const SLIDING: f32 = 0.13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -82,6 +90,9 @@ pub enum Command {
     ZoomOut,
     ZoomReset,
     SetDefault,
+    MoveTabLeft,
+    MoveTabRight,
+    Font,
 }
 
 impl Command {
@@ -113,6 +124,9 @@ impl Command {
             ZoomOut,
             ZoomReset,
             SetDefault,
+            MoveTabLeft,
+            MoveTabRight,
+            Font,
         ];
         all.into_iter().find(|command| *command as u16 == id)
     }
@@ -123,6 +137,9 @@ impl Command {
 pub enum Part {
     None,
     Menu,
+    /// The arrows at the sides of the tabs, when they do not fit.
+    Earlier,
+    Later,
     Tab(usize),
     CloseTab(usize),
     Add,
@@ -140,6 +157,22 @@ enum Drag {
     Text(u32, Range<usize>),
     /// Holding the scrollbar this far below the top of its thumb.
     Scroll(i32),
+    /// Holding the active tab.
+    Tab(Held),
+    /// Holding an arrow that moves the tabs to one side (-1) or the other (1).
+    Arrow(i32),
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    /// How far from the left edge of the tab the mouse has it.
+    grab: i32,
+    /// Where the mouse was pressed.
+    from: i32,
+    /// The left edge of the tab, since the mouse went far enough to take it along.
+    left: Option<i32>,
+    /// Where the tab was among the others.
+    place: usize,
 }
 
 pub struct Tab {
@@ -154,6 +187,8 @@ pub struct Tab {
     view: View,
     /// The revision that is already kept on the disk.
     kept: Option<u64>,
+    /// How far from its place the tab was drawn at some moment, from which it slides there.
+    slide: Option<(i32, Instant)>,
 }
 
 impl Tab {
@@ -170,7 +205,15 @@ impl Tab {
             },
             record,
             kept: None,
+            slide: None,
         }
+    }
+
+    /// How far from its place the tab is now, in pixels to the right.
+    fn aside(&self) -> i32 {
+        let Some((from, start)) = self.slide else { return 0 };
+        let rest = 1.0 - start.elapsed().as_secs_f32() / SLIDING;
+        (from as f32 * rest.max(0.0).powi(3)).round() as i32
     }
 
     /// An empty note without a file has nothing to keep.
@@ -202,6 +245,19 @@ impl Tab {
             stamp: self.stamp,
         }
     }
+}
+
+/// Where the tabs are in the bar.
+struct Strip {
+    /// Of one tab.
+    width: i32,
+    /// The left edge of the first tab, which may be out of view.
+    first: i32,
+    /// The part of the bar that shows tabs.
+    start: i32,
+    end: i32,
+    /// The width of the arrows on both sides of it. 0 when all tabs fit.
+    arrow: i32,
 }
 
 struct Closed {
@@ -247,26 +303,30 @@ pub struct App {
     clicks: (u32, i32, POINT),
     wheel: i32,
     wheel_across: i32,
+    /// Pixels of the tabs that are past the left side, when they do not fit.
+    tabs_left: i32,
 
     /// What moves in the scrollbar, where it was last drawn. None when all text is in view.
     thumb: Option<RECT>,
     zoom: u32,
+    /// The one that was chosen, also when it is not installed any more.
+    font: Font,
     search: search::Search,
     /// The panel to find text, which is a window of its own over this one.
     panel: Option<(HWND, RECT)>,
 }
 
-/// The font of the text and the height of its rows.
-fn text_font(write: &IDWriteFactory, scale: f32, zoom: u32) -> Result<(IDWriteTextFormat, i32)> {
+fn letters(write: &IDWriteFactory, font: &Font, scale: f32, zoom: u32) -> Result<Letters> {
     let scale = scale * zoom as f32 / 100.0;
-    let row = (23.0 * scale).round() as i32;
-    Ok((paint::text_format(write, 15.0 * scale, row)?, row))
+    Letters::new(write, font, 15.0 * scale, (23.0 * scale).round() as i32)
 }
 
 /// The fonts of the names of the tabs and of the line and column.
 fn label_fonts(write: &IDWriteFactory, scale: f32) -> Result<(IDWriteTextFormat, IDWriteTextFormat)> {
-    let label = paint::label_format(write, 13.0 * scale, false)?;
-    Ok((label, paint::label_format(write, 12.0 * scale, true)?))
+    let label = paint::label_format(write, 13.0 * scale)?;
+    let status = paint::label_format(write, 12.0 * scale)?;
+    unsafe { status.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
+    Ok((label, status))
 }
 
 impl App {
@@ -275,8 +335,9 @@ impl App {
         let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.0;
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let zoom = session.zoom.unwrap_or(ZOOM.1).clamp(ZOOM.0, ZOOM.2);
-        let (format, row) = text_font(&write, scale, zoom)?;
-        let page = Page::new(write.clone(), format, row, !session.no_wrap);
+        let font = session.font.unwrap_or_default();
+        let letters = letters(&write, &font, scale, zoom)?;
+        let page = Page::new(write.clone(), letters, !session.no_wrap);
         let (label, status) = label_fonts(&write, scale)?;
         let dark = system::is_dark();
         system::set_dark(window, dark);
@@ -319,8 +380,10 @@ impl App {
             clicks: (0, 0, POINT::default()),
             wheel: 0,
             wheel_across: 0,
+            tabs_left: 0,
             thumb: None,
             zoom,
+            font,
             search: search::Search::default(),
             panel: None,
         };
@@ -366,33 +429,65 @@ impl App {
         self.width - 3 * self.px(46)
     }
 
-    /// Left edge and width of the first tab, and where tabs end.
-    fn tab_places(&self) -> (i32, i32, i32) {
-        let left = self.px(48);
-        let end = self.buttons() - self.px(42) - self.px(24);
+    /// Tabs get narrower only as far as their names can be read. From there on they scroll.
+    fn strip(&self) -> Strip {
+        let (start, end) = (self.px(48), self.buttons() - self.px(66));
         let count = self.tabs.len() as i32;
-        let width = ((end - left) / count).clamp(self.px(80), self.px(170));
-        // When they do not fit, the active one stays in view.
-        let past = (self.active as i32 + 1) * width - (end - left).max(width);
-        (left - past.max(0), width, end)
+        let (mut width, mut arrow) = ((end - start) / count, 0);
+        if count > 1 && width < self.px(120) {
+            arrow = self.px(24);
+            width = self.px(120).min(end - start - 2 * arrow);
+        }
+        Strip {
+            width: width.clamp(self.px(60), self.px(170)),
+            first: start + arrow - self.tabs_left,
+            start: start + arrow,
+            end: end - arrow,
+            arrow,
+        }
     }
 
+    /// The place of a tab, where the mouse finds it.
     fn tab_area(&self, tab: usize) -> RECT {
-        let (first, width, _) = self.tab_places();
+        let Strip { width, first, .. } = self.strip();
         let left = first + tab as i32 * width;
         rect(left, self.px(7), left + width, self.bar_height())
     }
 
-    fn close_area(&self, tab: usize) -> RECT {
+    /// Where a tab is drawn: with the mouse that holds it, or on the way to its place.
+    fn drawn_area(&self, tab: usize) -> RECT {
         let area = self.tab_area(tab);
+        let left = match self.drag {
+            Drag::Tab(Held { left: Some(left), .. }) if tab == self.active => left,
+            _ => area.left + self.tabs[tab].aside(),
+        };
+        rect(left, area.top, left + area.right - area.left, area.bottom)
+    }
+
+    /// Whether some of a tab is out of view. Its button to close it does not work then, as it may be
+    /// all that is left to press to see the tab.
+    fn is_cut(&self, area: RECT) -> bool {
+        let Strip { start, end, .. } = self.strip();
+        area.left < start || area.right > end
+    }
+
+    fn close_area(&self, area: RECT) -> RECT {
         let (size, right) = (self.px(24), area.right - self.px(5));
         let top = (area.top + area.bottom - size) / 2;
         rect(right - size, top, right, top + size)
     }
 
+    /// The arrows at the start and at the end of the tabs. They have no width when all tabs fit.
+    fn arrow_areas(&self) -> [RECT; 2] {
+        let Strip { start, end, arrow, .. } = self.strip();
+        let area = |left: i32| rect(left, 0, left + arrow, self.bar_height());
+        [area(start - arrow), area(end)]
+    }
+
     fn add_area(&self) -> RECT {
-        let (first, width, end) = self.tab_places();
-        let left = (first + self.tabs.len() as i32 * width).min(end);
+        let strip = self.strip();
+        let left = (strip.first + self.tabs.len() as i32 * strip.width).min(strip.end + strip.arrow);
+        let left = if strip.arrow > 0 { strip.end + strip.arrow } else { left };
         rect(left, 0, left + self.px(42), self.bar_height())
     }
 
@@ -414,12 +509,17 @@ impl App {
         if inside(self.add_area()) {
             return Part::Add;
         }
-        if x >= self.px(48) && x < self.tab_places().2 {
+        let [earlier, later] = self.arrow_areas();
+        if inside(earlier) || inside(later) {
+            return if inside(earlier) { Part::Earlier } else { Part::Later };
+        }
+        if x >= earlier.right && x < later.left {
             for tab in 0..self.tabs.len() {
-                if inside(self.close_area(tab)) {
+                let area = self.tab_area(tab);
+                if inside(self.close_area(area)) && !self.is_cut(area) {
                     return Part::CloseTab(tab);
                 }
-                if inside(self.tab_area(tab)) {
+                if inside(area) {
                     return Part::Tab(tab);
                 }
             }
@@ -482,6 +582,7 @@ impl App {
         self.page.resize(area.right - area.left, area.bottom - area.top);
         let (doc, view, page) = self.parts();
         page.settle(doc, view);
+        self.reveal_tab();
         self.redraw_all();
         self.place_caret();
     }
@@ -496,19 +597,19 @@ impl App {
         if let Ok(fonts) = label_fonts(&self.write, self.scale) {
             (self.label, self.status) = fonts;
         }
-        self.text_font_changed();
+        self.letters_changed();
     }
 
-    fn text_font_changed(&mut self) {
-        let before = self.page.row;
-        if let Ok((format, row)) = text_font(&self.write, self.scale, self.zoom) {
-            self.page.set_font(format, row);
+    fn letters_changed(&mut self) {
+        let (row, digit) = (self.page.row, self.page.letters.digit);
+        if let Ok(letters) = letters(&self.write, &self.font, self.scale, self.zoom) {
+            self.page.set_letters(letters);
         }
         // The same rows stay at the top.
         for tab in &mut self.tabs {
             let view = &mut tab.view;
-            view.offset = view.offset / before * self.page.row;
-            view.left = view.left * self.page.row / before;
+            view.offset = view.offset / row * self.page.row;
+            view.left = (view.left as f32 * self.page.letters.digit / digit) as i32;
             view.column = None;
         }
         let (width, height) = (self.width, self.height);
@@ -521,7 +622,20 @@ impl App {
         let zoom = zoom.clamp(ZOOM.0, ZOOM.2);
         if self.zoom != zoom {
             self.zoom = zoom;
-            self.text_font_changed();
+            self.letters_changed();
+            self.keep_soon();
+        }
+    }
+
+    /// The font that was chosen, and the one that is used.
+    pub fn fonts(&self) -> (Font, Font) {
+        (self.font.clone(), self.page.letters.font.clone())
+    }
+
+    pub fn set_font(&mut self, font: Font) {
+        if self.font != font {
+            self.font = font;
+            self.letters_changed();
             self.keep_soon();
         }
     }
@@ -551,8 +665,8 @@ impl App {
         self.write.clone()
     }
 
-    pub fn width(&self) -> i32 {
-        self.width
+    pub fn size(&self) -> (i32, i32) {
+        (self.width, self.height)
     }
 
     /// Where the panel to find text is, or None when it is closed.
@@ -710,45 +824,15 @@ impl App {
         let (height, line) = (self.bar_height(), self.scale * 1.1);
         let unit = |size: f32| size * self.scale;
         canvas.fill(rect(0, 0, self.width, height), theme.bar);
-        for (n, tab) in self.tabs.iter().enumerate() {
-            let area = self.tab_area(n);
-            if !canvas.shows(area) {
-                continue;
-            }
-            let (active, over) = (
-                n == self.active,
-                matches!(self.hover, Part::Tab(t) | Part::CloseTab(t) if t == n),
-            );
-            if active || over {
-                // The lower corners are below the bar, where they do not show.
-                let shape = rect(area.left, area.top, area.right, area.bottom + self.px(8));
-                canvas.fill_round(shape, unit(7.0), if active { theme.paper } else { theme.hover });
-            }
-            let close = self.close_area(n);
-            let name = rect(area.left + self.px(12), area.top, close.left - self.px(2), area.bottom);
-            canvas.text(
-                name,
-                &tab.name,
-                &self.label,
-                if active { theme.ink } else { theme.soft },
-            );
-            let (x, y) = (
-                (close.left + close.right) as f32 / 2.0,
-                (close.top + close.bottom) as f32 / 2.0,
-            );
-            if self.hover == Part::CloseTab(n) {
-                canvas.fill_round(close, unit(5.0), if active { theme.hover } else { theme.bar });
-            }
-            if tab.is_unsaved() && self.hover != Part::CloseTab(n) {
-                canvas.dot(x, y, unit(3.5), theme.rust);
-            } else {
-                self.draw_cross(canvas, x, y, unit(3.5), theme.soft);
-            }
+        // The active one may be moving over the others.
+        let others = (0..self.tabs.len()).filter(|tab| *tab != self.active);
+        for tab in others.chain([self.active]) {
+            self.draw_tab(canvas, tab);
         }
         // Tabs that do not fit end behind the buttons.
-        let add = self.add_area();
-        canvas.fill(rect(0, 0, self.px(48), height), theme.bar);
-        canvas.fill(rect(add.left, 0, self.width, height), theme.bar);
+        let (add, [earlier, later]) = (self.add_area(), self.arrow_areas());
+        canvas.fill(rect(0, 0, earlier.right, height), theme.bar);
+        canvas.fill(rect(add.left.min(later.left), 0, self.width, height), theme.bar);
 
         let button = |part: Part, area: RECT, color: u32| {
             if self.hover == part {
@@ -767,6 +851,19 @@ impl App {
                 line,
                 theme.ink,
             );
+        }
+        if earlier.left < earlier.right {
+            let (left, last) = (self.tabs_left, self.tabs_past());
+            for (part, area, way, more) in [
+                (Part::Earlier, earlier, -1.0, left > 0),
+                (Part::Later, later, 1.0, left < last),
+            ] {
+                let (x, y) = button(part, area, if more { theme.hover } else { theme.bar });
+                let (color, tip) = (if more { theme.ink } else { theme.hover }, (x + unit(2.0 * way), y));
+                for side in [-4.5, 4.5] {
+                    canvas.line((x - unit(2.0 * way), y + unit(side)), tip, line, color);
+                }
+            }
         }
         let (x, y) = button(Part::Add, add, theme.hover);
         canvas.line((x - unit(5.0), y), (x + unit(5.0), y), line, theme.ink);
@@ -803,6 +900,39 @@ impl App {
             unit(5.0),
             if self.hover == Part::Close { 0xFFFFFF } else { theme.ink },
         );
+    }
+
+    fn draw_tab(&self, canvas: &Canvas, n: usize) {
+        let (theme, tab, area) = (self.theme, &self.tabs[n], self.drawn_area(n));
+        if !canvas.shows(area) {
+            return;
+        }
+        let unit = |size: f32| size * self.scale;
+        let (active, over) = (
+            n == self.active,
+            matches!(self.hover, Part::Tab(t) | Part::CloseTab(t) if t == n),
+        );
+        if active || over {
+            // The lower corners are below the bar, where they do not show.
+            let shape = rect(area.left, area.top, area.right, area.bottom + self.px(8));
+            canvas.fill_round(shape, unit(7.0), if active { theme.paper } else { theme.hover });
+        }
+        let close = self.close_area(area);
+        let name = rect(area.left + self.px(12), area.top, close.left - self.px(2), area.bottom);
+        let ink = if active { theme.ink } else { theme.soft };
+        canvas.text(name, &tab.name, &self.label, ink);
+        let (x, y) = (
+            (close.left + close.right) as f32 / 2.0,
+            (close.top + close.bottom) as f32 / 2.0,
+        );
+        if self.hover == Part::CloseTab(n) {
+            canvas.fill_round(close, unit(5.0), if active { theme.hover } else { theme.bar });
+        }
+        if tab.is_unsaved() && self.hover != Part::CloseTab(n) {
+            canvas.dot(x, y, unit(3.5), theme.rust);
+        } else if !self.is_cut(area) {
+            self.draw_cross(canvas, x, y, unit(3.5), theme.soft);
+        }
     }
 
     fn draw_cross(&self, canvas: &Canvas, x: f32, y: f32, size: f32, color: u32) {
@@ -1223,10 +1353,13 @@ impl App {
             Command::ZoomIn => self.set_zoom(self.zoom / 10 * 10 + 10),
             Command::ZoomOut => self.set_zoom(self.zoom.div_ceil(10) * 10 - 10),
             Command::ZoomReset => self.set_zoom(ZOOM.1),
+            Command::MoveTabLeft => self.shift_tab(-1),
+            Command::MoveTabRight => self.shift_tab(1),
             // These need a dialog, the clipboard or the panel.
             Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
             Command::Cut | Command::Copy | Command::Paste => {}
-            Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious | Command::SetDefault => {}
+            Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious => {}
+            Command::Font | Command::SetDefault => {}
         }
     }
 
@@ -1255,6 +1388,7 @@ impl App {
                 Command::WordWrap,
                 if self.page.wrap { State::Checked } else { State::Usable },
             )),
+            row("Font…", "", Command::Font),
             row("Zoom in", "Ctrl++", Command::ZoomIn),
             row("Zoom out", "Ctrl+-", Command::ZoomOut),
         ];
@@ -1321,7 +1455,23 @@ impl App {
             self.clicks.0 = 0;
         }
         match part {
-            Part::Tab(tab) => self.activate(tab),
+            Part::Tab(tab) => {
+                let id = self.tabs[tab].id;
+                self.activate(tab);
+                // It is another one when the text of this one could not be read.
+                if self.tabs[self.active].id == id {
+                    self.drag = Drag::Tab(Held {
+                        grab: x - self.tab_area(self.active).left,
+                        from: x,
+                        left: None,
+                        place: self.active,
+                    });
+                }
+            }
+            Part::Earlier | Part::Later => {
+                self.drag = Drag::Arrow(if part == Part::Later { 1 } else { -1 });
+                self.repeat(300);
+            }
             Part::Scrollbar => {
                 let Some(thumb) = self.thumb else { return };
                 let inside = y >= thumb.top && y < thumb.bottom;
@@ -1370,6 +1520,7 @@ impl App {
 
     pub fn mouse_drag(&mut self, x: i32, y: i32) {
         match &self.drag {
+            Drag::Tab(held) => self.drag_tab(x, *held),
             Drag::Scroll(grab) => self.drag_thumb(y, *grab),
             Drag::Text(unit, first) => {
                 let (unit, first) = (*unit, first.clone());
@@ -1415,7 +1566,7 @@ impl App {
                     }
                 }
             }
-            Drag::None => {}
+            Drag::Arrow(_) | Drag::None => {}
         }
     }
 
@@ -1424,13 +1575,81 @@ impl App {
     }
 
     pub fn end_drag(&mut self) {
-        if self.is_dragging() {
-            self.drag = Drag::None;
-            self.redraw(self.scrollbar());
-            unsafe {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::None => return,
+            Drag::Tab(held) => {
+                if let Some(left) = held.left {
+                    let before = self.tabs_left;
+                    self.reveal_tab();
+                    self.slide(0..self.tabs.len(), self.tabs_left - before);
+                    let place = self.tab_area(self.active).left;
+                    self.tabs[self.active].slide = None;
+                    self.slide(self.active..self.active + 1, left - place);
+                    self.keep_soon();
+                }
+            }
+            Drag::Text(..) | Drag::Scroll(_) => self.redraw(self.scrollbar()),
+            Drag::Arrow(_) => {}
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.window), DRAG);
+            let _ = KillTimer(Some(self.window), REPEAT);
+        }
+    }
+
+    /// Moves the tabs by one, and again after some milliseconds, while an arrow is held.
+    pub fn repeat(&mut self, wait: u32) {
+        let Drag::Arrow(way) = self.drag else { return };
+        let before = self.tabs_left;
+        self.scroll_tabs(way * self.strip().width);
+        self.slide(0..self.tabs.len(), self.tabs_left - before);
+        unsafe {
+            SetTimer(Some(self.window), REPEAT, wait, None);
+        }
+    }
+
+    /// The tab goes with the mouse, inside of the bar, and takes the place that it covers most.
+    fn drag_tab(&mut self, x: i32, mut held: Held) {
+        let far = unsafe { GetSystemMetricsForDpi(SM_CXDRAG, (self.scale * 96.0) as u32) };
+        if held.left.is_none() && (x - held.from).abs() < far {
+            return;
+        }
+        let Strip { width, start, end, .. } = self.strip();
+        let wanted = x - held.grab;
+        // At the sides, the ones that are out of view come in.
+        let by = if wanted < start {
+            -self.px(12)
+        } else if wanted + width > end {
+            self.px(12)
+        } else {
+            0
+        };
+        let more = self.scroll_tabs(by);
+        let first = self.strip().first;
+        let last = (first + (self.tabs.len() as i32 - 1) * width).min(end - width);
+        let left = wanted.clamp(start, last.max(start));
+        held.left = Some(left);
+        self.drag = Drag::Tab(held);
+        self.tabs[self.active].slide = None;
+        self.hover = Part::None;
+        let to = (left - first + width / 2) / width;
+        self.move_tab(to.clamp(0, self.tabs.len() as i32 - 1) as usize);
+        self.redraw_bar();
+        unsafe {
+            if more {
+                SetTimer(Some(self.window), DRAG, 30, None);
+            } else {
                 let _ = KillTimer(Some(self.window), DRAG);
             }
         }
+    }
+
+    /// Puts the tab that the mouse holds back where it was. False when it holds none.
+    pub fn put_back(&mut self) -> bool {
+        let Drag::Tab(held) = self.drag else { return false };
+        self.move_tab(held.place);
+        self.end_drag();
+        true
     }
 
     pub fn mouse_up(&mut self, x: i32, y: i32) {
@@ -1448,6 +1667,104 @@ impl App {
     }
 
     // Tabs
+
+    /// Gives the active tab another place among the others, which make room for it.
+    fn move_tab(&mut self, to: usize) {
+        let (from, width) = (self.active, self.strip().width);
+        if from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = to;
+        if to > from {
+            self.slide(from..to, width);
+        } else {
+            self.slide(to + 1..from + 1, -width);
+        }
+    }
+
+    /// One place to the left or to the right.
+    fn shift_tab(&mut self, by: isize) {
+        self.end_drag();
+        let (from, to) = (self.active, self.active.saturating_add_signed(by));
+        if from == to || to >= self.tabs.len() {
+            return;
+        }
+        let before = self.tab_area(from).left;
+        self.move_tab(to);
+        self.reveal_tab();
+        let place = self.tab_area(to).left;
+        self.slide(to..to + 1, before - place);
+        self.keep_soon();
+    }
+
+    /// Tabs that are this far from their new places go there in a moment, unless Windows was told
+    /// to do without such movements.
+    fn slide(&mut self, tabs: Range<usize>, by: i32) {
+        let mut moving = BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut moving).cast()),
+                Default::default(),
+            );
+            SetTimer(Some(self.window), SLIDE, USER_TIMER_MINIMUM, None);
+        }
+        for tab in &mut self.tabs[tabs] {
+            let from = tab.aside() + by;
+            tab.slide = moving.as_bool().then(|| (from, Instant::now()));
+        }
+        self.redraw_bar();
+    }
+
+    pub fn slide_on(&mut self) {
+        for tab in &mut self.tabs {
+            tab.slide = tab.slide.filter(|_| tab.aside() != 0);
+        }
+        if self.tabs.iter().all(|tab| tab.slide.is_none()) {
+            unsafe {
+                let _ = KillTimer(Some(self.window), SLIDE);
+            }
+        }
+        self.redraw_bar();
+    }
+
+    /// The pixels of the tabs that do not fit.
+    fn tabs_past(&self) -> i32 {
+        let Strip { width, start, end, .. } = self.strip();
+        (self.tabs.len() as i32 * width - (end - start).max(width)).max(0)
+    }
+
+    /// Moves the tabs that do not fit. False when they are already at that end.
+    fn scroll_tabs(&mut self, by: i32) -> bool {
+        let left = (self.tabs_left + by).clamp(0, self.tabs_past());
+        std::mem::replace(&mut self.tabs_left, left) != left
+    }
+
+    /// Has the active tab in view, with as little movement as possible, so that a tab stays under
+    /// the mouse that pressed it.
+    fn reveal_tab(&mut self) {
+        let Strip { width, start, end, .. } = self.strip();
+        let left = self.active as i32 * width;
+        self.tabs_left = self.tabs_left.clamp(left + width - (end - start).max(width), left);
+        self.scroll_tabs(0);
+    }
+
+    /// The wheel over the tabs. False when all of them are in view.
+    pub fn wheel_tabs(&mut self, delta: i32) -> bool {
+        if self.tabs_past() == 0 {
+            return false;
+        }
+        self.wheel -= delta * self.strip().width;
+        let by = self.wheel / 120;
+        self.wheel -= by * 120;
+        if self.scroll_tabs(by) {
+            self.redraw_bar();
+        }
+        true
+    }
 
     fn add_blank(&mut self) {
         let taken = |name: &String| self.tabs.iter().any(|tab| tab.name == *name);
@@ -1561,6 +1878,7 @@ impl App {
             tab = self.active.min(self.tabs.len() - 1);
         }
         self.active = tab;
+        self.reveal_tab();
         self.page.forget();
         self.caret = None;
         let (doc, view, page) = self.parts();
@@ -1574,6 +1892,7 @@ impl App {
     }
 
     pub fn close(&mut self, tab: usize) {
+        self.end_drag();
         let closed = self.tabs.remove(tab);
         if !closed.is_blank() {
             let doc = closed.doc.as_ref().filter(|_| closed.is_unsaved());
@@ -1588,10 +1907,14 @@ impl App {
         if self.tabs.is_empty() {
             self.add_blank();
         }
-        if tab < self.active {
-            self.active -= 1;
+        if tab == self.active {
+            return self.activate(tab);
         }
-        self.activate(self.active);
+        self.active -= usize::from(tab < self.active);
+        // The others stay in view, so that several can be closed in a row.
+        self.scroll_tabs(0);
+        self.redraw_bar();
+        self.keep_soon();
     }
 
     fn reopen(&mut self) {
@@ -1839,6 +2162,7 @@ impl App {
             maximized: unsafe { IsZoomed(self.window) }.as_bool() || place.flags == WPF_RESTORETOMAXIMIZED,
             zoom: (self.zoom != ZOOM.1).then_some(self.zoom),
             no_wrap: !self.page.wrap,
+            font: (self.font != Font::default()).then(|| self.font.clone()),
         }
     }
 }

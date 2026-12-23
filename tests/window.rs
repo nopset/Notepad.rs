@@ -337,71 +337,9 @@ fn zoom_and_word_wrap_are_kept() {
 /// The same random steps for each seed.
 fn check_random_steps(first_seed: u32) {
     let folder = Folder::new(&format!("parts-{first_seed}"));
-    let mut text = String::new();
-    for n in 0..300 {
-        let words = "ação e reação, the quick brown fox 😀 ".repeat(n % 7);
-        text += &format!("{n}\t{words}\r\n");
-    }
-    text += &"x".repeat(10_000);
-    let file = folder.file("long.txt", text.as_bytes());
-    let program = Program::start(&folder, &[&file]);
+    let program = Program::start(&folder, &[&folder.long_file()]);
     program.save_picture("text");
-    if first_seed.is_multiple_of(2) {
-        program.command(REPLACE);
-        program.fill(program.panel()[1], "FOX");
-    }
-    let mut seed = first_seed;
-    let mut random = |below: u32| {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (seed >> 16) % below
-    };
-    let keys = [
-        VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_BACK, VK_DELETE, VK_DOWN, VK_DOWN,
-    ];
-    let mut done = Vec::new();
-    for step in 0..100 {
-        let (x, y) = (random(860) as i32, 50 + random(520) as i32);
-        let action = random(15);
-        match action {
-            0..=3 => program.key(keys[random(keys.len() as u32) as usize]),
-            4 => program.text("w"),
-            5 => program.text("\r"),
-            6 => program.text("a longer piece of text that may wrap the line "),
-            7 => {
-                let delta = [120i32, -120, -360, 40][random(4) as usize];
-                program.send(WM_MOUSEWHEEL, (delta << 16) as u32 as usize, 0);
-            }
-            8 => program.command(if random(3) == 0 { REDO } else { UNDO }),
-            9 => {
-                program.mouse(WM_LBUTTONDOWN, x, y);
-                program.mouse(WM_MOUSEMOVE, random(860) as i32, 50 + random(520) as i32);
-                program.mouse(WM_LBUTTONUP, x, y);
-            }
-            10 => {
-                program.click(x, y);
-            }
-            12 => program.command([FIND_NEXT, FIND_PREVIOUS, FIND][random(3) as usize]),
-            13 => program.command([ZOOM_IN, ZOOM_OUT, WORD_WRAP][random(3) as usize]),
-            14 => {
-                let delta = [120i32, 360, -120][random(3) as usize];
-                program.send(WM_MOUSEHWHEEL, (delta << 16) as u32 as usize, 0);
-            }
-            _ if step % 5 == 0 => program.command(SELECT_ALL),
-            // Several changes before anything is drawn.
-            _ => {
-                program.key(VK_DOWN);
-                program.send(WM_MOUSEWHEEL, (-120i32 << 16) as u32 as usize, 0);
-                program.text("z");
-            }
-        }
-        done.push(action);
-        let last = &done[done.len().saturating_sub(4)..];
-        program.check_picture(&format!("step {step}, after {last:?}"));
-        // Typing over everything would leave nothing to test.
-        if step % 5 == 0 && action == 11 {
-            program.key(VK_LEFT);
-        }
-    }
+    program.random_steps(first_seed, 100);
     program.save_picture("after");
 }
 

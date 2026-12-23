@@ -3,7 +3,6 @@
 #![allow(dead_code)]
 
 use std::{
-    cell::Cell,
     ffi::OsString,
     fs,
     os::windows::ffi::OsStrExt,
@@ -43,6 +42,9 @@ pub const FIND_PREVIOUS: usize = 119;
 pub const WORD_WRAP: usize = 120;
 pub const ZOOM_IN: usize = 121;
 pub const ZOOM_OUT: usize = 122;
+pub const MOVE_TAB_LEFT: usize = 125;
+pub const MOVE_TAB_RIGHT: usize = 126;
+pub const FONT: usize = 127;
 
 pub static DESKTOP: OnceLock<usize> = OnceLock::new();
 
@@ -60,6 +62,17 @@ impl Folder {
         let path = self.0.join(name);
         fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// Lines of all lengths, with tabs, accents and emoji, and one that is very long.
+    pub fn long_file(&self) -> PathBuf {
+        let mut text = String::new();
+        for n in 0..300 {
+            let words = "ação e reação, the quick brown fox 😀 ".repeat(n % 7);
+            text += &format!("{n}\t{words}\r\n");
+        }
+        text += &"x".repeat(10_000);
+        self.file("long.txt", text.as_bytes())
     }
 
     /// The texts that are kept in the folder of the program.
@@ -116,7 +129,8 @@ pub fn launch_program(program: &Path, folder: &Folder, files: &[&Path], more: &[
         .flat_map(|(name, value)| wide(&format!("{name}={value}")))
         .collect();
     block.push(0);
-    let mut desktop = wide("notepad-rs-tests");
+    // Other tests that run at the same time would take the keyboard from the windows of these.
+    let mut desktop = wide(&format!("notepad-rs-tests-{}", std::process::id()));
     unsafe {
         // One handle for all tests: opening the desktop again may be denied.
         let desk = *DESKTOP.get_or_init(|| {
@@ -288,7 +302,12 @@ impl Program {
             let error = unsafe { GetLastError() };
             let mut code = 0;
             let _ = unsafe { GetExitCodeProcess(self.process, &mut code) };
-            panic!("the program stopped answering message {message:#x}, exit code {code:#x}, {error:?}");
+            // It waits for an answer to its menu, or to a question.
+            let open = [w!("#32768"), w!("#32770")].map(|class| window_like(self, class).is_some());
+            panic!(
+                "the program stopped answering message {message:#x} with {w:?} {l:?}, exit code {code:#x}, {error:?}, \
+                 menu and question open: {open:?}"
+            );
         }
         answer as isize
     }
@@ -367,6 +386,11 @@ impl Program {
         }
     }
 
+    /// The panel to choose the font, while it is open.
+    pub fn fonts(&self) -> Option<HWND> {
+        unsafe { FindWindowExW(Some(self.window), None, w!("notepad.rs fonts"), None).ok() }
+    }
+
     pub fn send_to(&self, window: HWND, message: u32, w: usize, l: isize) {
         Program {
             process: HANDLE::default(),
@@ -397,6 +421,20 @@ impl Program {
     pub fn click(&self, x: i32, y: i32) {
         self.mouse(WM_LBUTTONDOWN, x, y);
         self.mouse(WM_LBUTTONUP, x, y);
+    }
+
+    /// Holds what is at one point and takes it to another, without letting it go.
+    pub fn hold(&self, from: (i32, i32), to: (i32, i32)) {
+        self.mouse(WM_LBUTTONDOWN, from.0, from.1);
+        for step in 1..=5 {
+            let part = |from: i32, to: i32| from + (to - from) * step / 5;
+            self.mouse(WM_MOUSEMOVE, part(from.0, to.0), part(from.1, to.1));
+        }
+    }
+
+    pub fn drag(&self, from: (i32, i32), to: (i32, i32)) {
+        self.hold(from, to);
+        self.mouse(WM_LBUTTONUP, to.0, to.1);
     }
 
     pub fn double_click(&self, x: i32, y: i32) {
@@ -457,6 +495,66 @@ impl Program {
         }
     }
 
+    /// Moves, edits, scrolls and selects, and looks at the picture after each step.
+    pub fn random_steps(&self, first_seed: u32, steps: usize) {
+        if first_seed.is_multiple_of(2) {
+            self.command(REPLACE);
+            self.fill(self.panel()[1], "FOX");
+        }
+        let mut seed = first_seed;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % below
+        };
+        let keys = [
+            VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_HOME, VK_END, VK_BACK, VK_DELETE, VK_DOWN, VK_DOWN,
+        ];
+        let mut done = Vec::new();
+        for step in 0..steps {
+            let (x, y) = (random(860) as i32, 50 + random(520) as i32);
+            let action = random(15);
+            match action {
+                0..=3 => self.key(keys[random(keys.len() as u32) as usize]),
+                4 => self.text("w"),
+                5 => self.text("\r"),
+                6 => self.text("a longer piece of text that may wrap the line "),
+                7 => {
+                    let delta = [120i32, -120, -360, 40][random(4) as usize];
+                    self.send(WM_MOUSEWHEEL, (delta << 16) as u32 as usize, 0);
+                }
+                8 => self.command(if random(3) == 0 { REDO } else { UNDO }),
+                9 => {
+                    self.mouse(WM_LBUTTONDOWN, x, y);
+                    self.mouse(WM_MOUSEMOVE, random(860) as i32, 50 + random(520) as i32);
+                    self.mouse(WM_LBUTTONUP, x, y);
+                }
+                10 => {
+                    self.click(x, y);
+                }
+                12 => self.command([FIND_NEXT, FIND_PREVIOUS, FIND][random(3) as usize]),
+                13 => self.command([ZOOM_IN, ZOOM_OUT, WORD_WRAP][random(3) as usize]),
+                14 => {
+                    let delta = [120i32, 360, -120][random(3) as usize];
+                    self.send(WM_MOUSEHWHEEL, (delta << 16) as u32 as usize, 0);
+                }
+                _ if step % 5 == 0 => self.command(SELECT_ALL),
+                // Several changes before anything is drawn.
+                _ => {
+                    self.key(VK_DOWN);
+                    self.send(WM_MOUSEWHEEL, (-120i32 << 16) as u32 as usize, 0);
+                    self.text("z");
+                }
+            }
+            done.push(action);
+            let last = &done[done.len().saturating_sub(4)..];
+            self.check_picture(&format!("step {step}, after {last:?}"));
+            // Typing over everything would leave nothing to test.
+            if step % 5 == 0 && action == 11 {
+                self.key(VK_LEFT);
+            }
+        }
+    }
+
     pub fn save_picture(&self, name: &str) {
         save(name, &self.picture(), self.size());
     }
@@ -497,28 +595,39 @@ impl Program {
         };
         let parts = picture();
         unsafe {
-            let _ = InvalidateRect(Some(self.window), None, false);
+            let _ = RedrawWindow(Some(self.window), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
+        let compare = |whole: &[u32]| (0..whole.len()).filter(|n| parts[*n] != whole[*n]).collect();
         let mut whole = picture();
+        let mut wrong: Vec<usize> = compare(&whole);
         // The caret may have blinked in between. In its next turn it is the same again, and what
         // was left behind by mistake is not.
         let clock = Instant::now();
-        while whole != parts && clock.elapsed() < Duration::from_millis(1500) {
+        while !wrong.is_empty() && clock.elapsed() < Duration::from_millis(1500) {
             sleep(Duration::from_millis(50));
-            whole = picture();
+            let next = picture();
+            let less = compare(&next);
+            if less.len() < wrong.len() {
+                (whole, wrong) = (next, less);
+            }
         }
-        let wrong: Vec<_> = (0..whole.len()).filter(|n| parts[*n] != whole[*n]).collect();
         if let (Some(first), Some(last)) = (wrong.first(), wrong.last()) {
             let row = row as usize;
             save("failed-parts", &parts, self.size());
             save("failed-whole", &whole, self.size());
             let columns = wrong.iter().map(|n| n % row);
             let (left, right) = (columns.clone().min().unwrap(), columns.max().unwrap());
-            if is_new_size(&wrong, row, whole.len()) {
+            let (far, together) = differences(&parts, &whole, &wrong, row);
+            // Windows keeps the letters that it has drawn, and uses them again at places that
+            // differ by a small part of a pixel. Then some of their edges are a little lighter or
+            // darker than before. A mistake of the program is larger, or has more pixels together.
+            let faint = far <= 32 && together <= 40 || far <= 80 && together <= 12;
+            if wrong.len() <= whole.len() / 500 && faint {
+                println!("rounding: {} pixels by up to {far}, {together} together", wrong.len());
                 return;
             }
             panic!(
-                "{when}: {} pixels differ, x {left}-{right}, y {}-{}",
+                "{when}: {} pixels differ by up to {far}, {together} together, x {left}-{right}, y {}-{}",
                 wrong.len(),
                 first / row,
                 last / row
@@ -527,20 +636,16 @@ impl Program {
     }
 }
 
-/// The first time that a computer draws letters of some size, Windows draws a few of their pixels
-/// in another way than from then on. A mistake of the program comes again, or is larger.
-fn is_new_size(wrong: &[usize], row: usize, all: usize) -> bool {
-    thread_local! {
-        static TIMES: Cell<u32> = const { Cell::new(0) };
-    }
+/// The largest difference of a color, and the most wrong pixels that are near each other.
+fn differences(one: &[u32], other: &[u32], wrong: &[usize], row: usize) -> (i32, usize) {
     let near = |a: usize, b: usize| (a % row).abs_diff(b % row) <= 4 && (a / row).abs_diff(b / row) <= 4;
     let around = |n: usize| wrong.iter().filter(|other| near(n, **other)).count();
-    if wrong.len() > all / 2000 || wrong.iter().any(|n| around(*n) > 12) {
-        return false;
-    }
-    TIMES.set(TIMES.get() + 1);
-    println!("{} pixels of a new size", wrong.len());
-    TIMES.get() <= 2
+    let color = |pixel: u32, shift: u32| (pixel >> shift & 0xFF) as i32;
+    let far = |n: usize, shift: u32| (color(one[n], shift) - color(other[n], shift)).abs();
+    let most = wrong.iter().flat_map(|n| [0, 8, 16].map(|shift| far(*n, shift)));
+    // Counting takes long when much is wrong.
+    let together = wrong.iter().take(2000).map(|n| around(*n));
+    (most.max().unwrap_or(0), together.max().unwrap_or(0))
 }
 
 impl Drop for Program {

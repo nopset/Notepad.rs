@@ -6,7 +6,9 @@ Plain text editor for Windows, written in Rust with Win32 and DirectWrite.
 
 ## What it does
 
-- Tabs, find and replace with regular expressions, zoom, word wrap, light and dark theme.
+- Tabs that can be sorted, with the mouse or with Ctrl+Shift+Page Up and Page Down. They scroll when they do not fit.
+- Find and replace with regular expressions, zoom, word wrap, light and dark theme.
+- Any installed font and weight, except symbol fonts, with the text itself as the preview.
 - Keeps unsaved text when it closes and brings it back, without asking.
 - Keeps the encoding and the line endings of each file.
 - Has no syntax highlighting, formatting, accounts, AI, telemetry or network access.

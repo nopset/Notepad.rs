@@ -2,6 +2,7 @@
 //! bitmap that has a strip of the window. Each strip goes to the window when it is ready, so there
 //! is no copy of the whole window in memory, and nothing waits for a graphics card.
 
+use notepad_rs::session::Font;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -488,44 +489,100 @@ fn round_box(area: RECT, radius: f32) -> impl Fn(f32, f32) -> f32 {
     }
 }
 
-pub fn text_format(write: &IDWriteFactory, size: f32, row: i32) -> Result<IDWriteTextFormat> {
+fn format(write: &IDWriteFactory, name: &HSTRING, weight: u16, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
-        let format = write.CreateTextFormat(
-            w!("Consolas"),
+        write.CreateTextFormat(
+            name,
             None,
-            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_WEIGHT(weight.into()),
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
             size,
             w!(""),
-        )?;
-        // Every row has the same height, whatever fonts its characters come from.
-        let row = row as f32;
-        format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, row, (row * 0.72).round())?;
-        let probe = write.CreateTextLayout(&[b' ' as u16; 4], &format, 1000.0, 1000.0)?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        probe.GetMetrics(&mut metrics)?;
-        format.SetIncrementalTabStop(metrics.widthIncludingTrailingWhitespace)?;
-        Ok(format)
+        )
     }
 }
 
-pub fn label_format(write: &IDWriteFactory, size: f32, right: bool) -> Result<IDWriteTextFormat> {
+/// How far a font goes above the line that its letters stand on and below it, in parts of its size.
+fn extent(write: &IDWriteFactory, font: &Font) -> Option<(f32, f32)> {
     unsafe {
-        let format = write.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!(""),
-        )?;
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        if right {
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+        let (mut fonts, mut place, mut found) = (None, 0, BOOL(0));
+        write.GetSystemFontCollection(&mut fonts, false).ok()?;
+        let fonts = fonts?;
+        fonts
+            .FindFamilyName(&HSTRING::from(&font.name), &mut place, &mut found)
+            .ok()?;
+        let family = found.as_bool().then(|| fonts.GetFontFamily(place).ok())??;
+        let (weight, stretch) = (DWRITE_FONT_WEIGHT(font.weight.into()), DWRITE_FONT_STRETCH_NORMAL);
+        let one = family.GetFirstMatchingFont(weight, stretch, DWRITE_FONT_STYLE_NORMAL);
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        one.ok()?.GetMetrics(&mut metrics);
+        let part = |size: u16| f32::from(size) / f32::from(metrics.designUnitsPerEm.max(1));
+        Some((part(metrics.ascent), part(metrics.descent)))
+    }
+}
+
+/// How the text is written.
+pub struct Letters {
+    /// The font that is used, which is not the chosen one when that is not installed any more.
+    pub font: Font,
+    pub format: IDWriteTextFormat,
+    /// The height of all rows, whatever fonts their characters come from.
+    pub row: i32,
+    /// The width of a digit.
+    pub digit: f32,
+}
+
+impl Letters {
+    /// Rows are `row` pixels high, or more when the font needs it.
+    pub fn new(write: &IDWriteFactory, font: &Font, size: f32, row: i32) -> Result<Self> {
+        Self::of(write, font, size, row).or_else(|_| Self::of(write, &Font::default(), size, row))
+    }
+
+    fn of(write: &IDWriteFactory, font: &Font, size: f32, row: i32) -> Result<Self> {
+        // Without the usual font, Windows finds another one by itself.
+        let usual = || (*font == Font::default()).then_some((0.92, 0.25));
+        let (up, down) = extent(write, font).or_else(usual).ok_or(E_INVALIDARG)?;
+        let (up, down) = (up * size, down * size);
+        let row = row.max((up + down).ceil() as i32);
+        let format = format(write, &HSTRING::from(&font.name), font.weight, size)?;
+        let base = ((row as f32 - up - down) / 2.0 + up).round();
+        unsafe {
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, row as f32, base)?;
+            let probe = write.CreateTextLayout(&[b'0' as u16; 4], &format, 10_000.0, 1000.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            probe.GetMetrics(&mut metrics)?;
+            let four = metrics.width.max(4.0);
+            format.SetIncrementalTabStop(four)?;
+            Ok(Self {
+                font: font.clone(),
+                format,
+                row,
+                digit: four / 4.0,
+            })
         }
+    }
+}
+
+/// For the words of the program, each in the middle of its place.
+pub fn label_format(write: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
+    let format = format(write, h!("Segoe UI"), 400, size)?;
+    unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)? };
+    one_row(write, format)
+}
+
+/// For names in letters of any font, which stand on the same line in rows of this height.
+pub fn name_format(write: &IDWriteFactory, font: &Font, size: f32, row: f32) -> Result<IDWriteTextFormat> {
+    let format = format(write, &HSTRING::from(&font.name), font.weight, size)?;
+    let base = (row / 2.0 + size * 0.36).round();
+    unsafe { format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, row, base)? };
+    one_row(write, format)
+}
+
+/// Text that does not fit ends with three dots.
+fn one_row(write: &IDWriteFactory, format: IDWriteTextFormat) -> Result<IDWriteTextFormat> {
+    unsafe {
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let sign = write.CreateEllipsisTrimmingSign(&format)?;
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,

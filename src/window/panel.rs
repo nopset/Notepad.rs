@@ -235,7 +235,7 @@ pub fn place() {
     let Some(windows) = WINDOWS.get().filter(|_| is_open()) else {
         return;
     };
-    let look = with(|app| (app.look(), app.width(), app.bar_height(), app.write()));
+    let look = with(|app| (app.look(), app.size().0, app.bar_height(), app.write()));
     let Some(((theme, scale), window, bar, write)) = look else {
         return;
     };
@@ -273,11 +273,13 @@ pub fn place() {
                 SendMessageW(field, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             }
             let make = || -> Result<Look> {
-                let middle = paint::label_format(&write, 13.0 * scale, false)?;
+                let middle = paint::label_format(&write, 13.0 * scale)?;
                 middle.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let count = paint::label_format(&write, 12.0 * scale)?;
+                count.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
                 Ok(Look {
                     middle,
-                    count: paint::label_format(&write, 12.0 * scale, true)?,
+                    count,
                     write: write.clone(),
                     scale,
                 })
