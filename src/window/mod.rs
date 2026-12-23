@@ -660,7 +660,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             WM_GETMINMAXINFO => {
                 let size = |size: u32| (size * GetDpiForWindow(window) / 96) as i32;
                 (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT {
-                    x: size(400),
+                    x: size(424),
                     y: size(200),
                 };
                 Some(0)

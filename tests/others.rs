@@ -316,7 +316,7 @@ fn a_thousand_tabs() {
         program.command(CLOSE_TAB);
     }
     // The first one in view, and the button to close it.
-    program.click(175, 23);
+    program.click(199, 23);
     program.command(NEW);
     program.text("one more");
     program.check_picture("tabs after closing");

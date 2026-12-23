@@ -7,7 +7,7 @@ mod search;
 
 use super::{
     page::{Page, Shown, View},
-    paint::{self, Canvas, DARK, LIGHT, Letters, Theme, rect},
+    paint::{self, Canvas, DARK, Icon, LIGHT, Letters, Theme, rect},
     system::{self, Row, State},
 };
 use notepad_rs::{
@@ -59,6 +59,8 @@ pub const GIVEN: u32 = WM_APP + 4;
 const CLOSED: usize = 20;
 /// In percent.
 const ZOOM: (u32, u32, u32) = (50, 100, 500);
+/// The width of the button of the menu, with the icon and the three lines.
+const MENU: i32 = 66;
 /// How long a tab takes to get to its place, in seconds.
 const SLIDING: f32 = 0.13;
 
@@ -305,6 +307,8 @@ pub struct App {
     wheel_across: i32,
     /// Pixels of the tabs that are past the left side, when they do not fit.
     tabs_left: i32,
+    /// None when Windows cannot give it.
+    icon: Option<Icon>,
 
     /// What moves in the scrollbar, where it was last drawn. None when all text is in view.
     thumb: Option<RECT>,
@@ -314,6 +318,10 @@ pub struct App {
     search: search::Search,
     /// The panel to find text, which is a window of its own over this one.
     panel: Option<(HWND, RECT)>,
+}
+
+fn icon(scale: f32) -> Option<Icon> {
+    Icon::new((16.0 * scale).round() as i32).ok()
 }
 
 fn letters(write: &IDWriteFactory, font: &Font, scale: f32, zoom: u32) -> Result<Letters> {
@@ -367,6 +375,7 @@ impl App {
             status,
             theme: if dark { &DARK } else { &LIGHT },
             scale,
+            icon: icon(scale),
             width: 0,
             height: 0,
             focused: false,
@@ -431,7 +440,7 @@ impl App {
 
     /// Tabs get narrower only as far as their names can be read. From there on they scroll.
     fn strip(&self) -> Strip {
-        let (start, end) = (self.px(48), self.buttons() - self.px(66));
+        let (start, end) = (self.px(MENU + 6), self.buttons() - self.px(66));
         let count = self.tabs.len() as i32;
         let (mut width, mut arrow) = ((end - start) / count, 0);
         if count > 1 && width < self.px(120) {
@@ -500,7 +509,7 @@ impl App {
             let bar = inside(self.scrollbar()) && self.thumb.is_some();
             return if bar { Part::Scrollbar } else { Part::Text };
         }
-        if x < self.px(42) {
+        if x < self.px(MENU) {
             return Part::Menu;
         }
         if x >= self.buttons() {
@@ -594,6 +603,7 @@ impl App {
 
     pub fn rescale(&mut self, dpi: u32) {
         self.scale = dpi as f32 / 96.0;
+        self.icon = icon(self.scale);
         if let Ok(fonts) = label_fonts(&self.write, self.scale) {
             (self.label, self.status) = fonts;
         }
@@ -843,7 +853,11 @@ impl App {
                 (area.top + area.bottom) as f32 / 2.0,
             )
         };
-        let (x, y) = button(Part::Menu, rect(0, 0, self.px(42), height), theme.hover);
+        button(Part::Menu, rect(0, 0, self.px(MENU), height), theme.hover);
+        if let Some(icon) = &self.icon {
+            canvas.icon(self.px(12), (height - icon.size) / 2, icon);
+        }
+        let (x, y) = (unit(48.0), height as f32 / 2.0);
         for row in [-3.5, 0.0, 3.5] {
             canvas.line(
                 (x - unit(6.0), y + unit(row)),

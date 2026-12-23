@@ -12,10 +12,45 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{DirectWrite::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::*,
     },
     core::*,
 };
+
+/// The icon of the program in one size, in pixels.
+pub struct Icon {
+    icon: HICON,
+    pub size: i32,
+}
+
+impl Icon {
+    pub fn new(size: i32) -> Result<Self> {
+        unsafe {
+            let program = GetModuleHandleW(None)?;
+            let icon = LoadImageW(
+                Some(program.into()),
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )?;
+            Ok(Self {
+                icon: HICON(icon.0),
+                size,
+            })
+        }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(self.icon);
+        }
+    }
+}
 
 pub struct Theme {
     pub paper: u32,
@@ -447,6 +482,19 @@ impl Canvas<'_> {
             let along = ((x * dx + y * dy) / length).clamp(0.0, 1.0);
             (x - dx * along).hypot(y - dy * along) - width / 2.0
         });
+    }
+
+    pub fn icon(&self, x: i32, y: i32, icon: &Icon) {
+        let size = icon.size;
+        if !self.shows(rect(x, y, x + size, y + size)) {
+            return;
+        }
+        unsafe {
+            let (x, y) = (x - self.area.left, y - self.area.top);
+            let _ = DrawIconEx(self.strip.dc, x, y, icon.icon, size, size, 0, None, DI_NORMAL);
+            // What comes next is drawn without GDI.
+            let _ = GdiFlush();
+        }
     }
 
     pub fn layout(&self, x: i32, y: i32, layout: &IDWriteTextLayout, rgb: u32, tall: bool) {

@@ -84,7 +84,7 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
                 let message = [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MBUTTONUP][random.below(4)];
                 let (x, y) = (far(&mut random), far(&mut random));
                 // The menu would wait for an answer.
-                if !(0..42).contains(&x) || !(0..40).contains(&y) {
+                if !(0..66).contains(&x) || !(0..40).contains(&y) {
                     program.mouse(message, x, y);
                 }
             }
@@ -184,7 +184,7 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
 
 const WM_MOUSELEAVE_: u32 = 0x2A3;
 /// Where the button of the menu ends with the largest scale. The menu would wait for an answer.
-const PAST_MENU: i32 = 106;
+const PAST_MENU: i32 = 166;
 
 #[test]
 fn senseless_input_1() {

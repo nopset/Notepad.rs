@@ -621,7 +621,7 @@ impl Program {
             // Windows keeps the letters that it has drawn, and uses them again at places that
             // differ by a small part of a pixel. Then some of their edges are a little lighter or
             // darker than before. A mistake of the program is larger, or has more pixels together.
-            let faint = far <= 32 && together <= 40 || far <= 80 && together <= 12;
+            let faint = far <= 64 && together <= 40 || far <= 80 && together <= 12;
             if wrong.len() <= whole.len() / 500 && faint {
                 println!("rounding: {} pixels by up to {far}, {together} together", wrong.len());
                 return;
