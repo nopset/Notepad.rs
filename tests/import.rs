@@ -324,8 +324,13 @@ mod window {
         assert!(answer(&program, IDOK).contains("It is a folder"));
         assert!(ended(folder_itself, 5000));
         assert!(!ended(one, 300) && !ended(two, 0));
-        program.command(CLOSE_TAB);
+        // Nobody goes on before the question has its answer, and the text is in the file.
+        program.text("new ");
+        program.close_unsaved(IDCANCEL);
+        assert!(!ended(two, 300));
+        program.close_unsaved(IDYES);
         assert!(ended(two, 5000) && !ended(one, 300));
+        assert_eq!(fs::read(&files[1]).unwrap(), b"new 2");
         // The end of the window is also the end of its tabs.
         program.close();
         assert!(ended(one, 5000));

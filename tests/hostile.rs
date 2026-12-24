@@ -16,7 +16,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{DataExchange::COPYDATASTRUCT, Threading::*},
+        System::{DataExchange::COPYDATASTRUCT, StationsAndDesktops::*, Threading::*},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::*,
@@ -58,6 +58,7 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
         Some(megabytes) => Program::start_with_memory(&folder, &files, megabytes),
         None => Program::start(&folder, &files),
     };
+    answer_questions(&program);
     let mut random = Random(seed);
     let mut last = Vec::new();
     let long = "a long line that wraps ".repeat(20);
@@ -185,6 +186,28 @@ fn senseless_input(seed: u32, memory: Option<usize>) {
     program.close();
     // What was left behind opens again.
     Program::start(&folder, &[]).close();
+}
+
+/// What is sent to the window waits until a question about closing a tab has its answer, which is
+/// "No" and "Cancel" by turns.
+fn answer_questions(program: &Program) {
+    let window = program.window.0 as usize;
+    std::thread::spawn(move || unsafe {
+        SetThreadDesktop(HDESK(*DESKTOP.get().unwrap() as _)).unwrap();
+        let program = Program {
+            process: HANDLE::default(),
+            window: HWND(window as _),
+            started: Duration::ZERO,
+        };
+        let mut answers = [IDNO, IDCANCEL].into_iter().cycle();
+        while IsWindow(Some(program.window)).as_bool() {
+            if let Some(question) = window_like(&program, w!("#32770")) {
+                let answer = answers.next().unwrap().0 as usize;
+                let _ = PostMessageW(Some(question), WM_COMMAND, WPARAM(answer), LPARAM(0));
+            }
+            sleep(Duration::from_millis(5));
+        }
+    });
 }
 
 const WM_MOUSELEAVE_: u32 = 0x2A3;
@@ -529,7 +552,7 @@ fn nothing_is_left_after_long_use() {
             let _ = unsafe { SetWindowPos(program.window, None, 0, 0, 700 + n as i32 % 9, 500, flags) };
             program.command(ZOOM_OUT);
             program.send_to(program.panel()[1], WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
-            program.command(CLOSE_TAB);
+            program.close_unsaved(IDNO);
         }
         sleep(Duration::from_millis(300));
     };

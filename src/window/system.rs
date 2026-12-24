@@ -110,6 +110,17 @@ pub fn ask(window: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(Some(window), &HSTRING::from(text), w!("Notepad.rs"), buttons) == IDYES }
 }
 
+/// Whether to save a text before its tab closes. None when the tab stays open.
+pub fn ask_to_save(window: HWND, name: &str) -> Option<bool> {
+    let text = HSTRING::from(format!("Do you want to save changes to {name}?"));
+    let buttons = MB_YESNOCANCEL | MB_ICONQUESTION;
+    match unsafe { MessageBoxW(Some(window), &text, w!("Notepad.rs"), buttons) } {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
+    }
+}
+
 const FILTERS: [COMDLG_FILTERSPEC; 2] = [
     COMDLG_FILTERSPEC {
         pszName: w!("Text files (*.txt)"),

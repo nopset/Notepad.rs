@@ -377,6 +377,15 @@ impl Program {
         self.send(WM_COMMAND, command, 0);
     }
 
+    /// Closes the active tab when its text is not saved, and answers the question about it. The
+    /// answer is the question.
+    pub fn close_unsaved(&self, button: MESSAGEBOX_RESULT) -> String {
+        self.post(WM_COMMAND, CLOSE_TAB, 0);
+        let question = answer(self, button);
+        self.send(WM_NULL, 0, 0);
+        question
+    }
+
     /// The panel to find, and its two fields.
     pub fn panel(&self) -> [HWND; 3] {
         unsafe {

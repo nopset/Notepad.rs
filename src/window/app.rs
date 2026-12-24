@@ -241,6 +241,12 @@ impl Tab {
         self.path.is_none() && !self.is_unsaved()
     }
 
+    /// An empty text for a file that does not exist yet is nothing to lose.
+    fn has_text_to_lose(&self) -> bool {
+        let is_nothing = self.stamp.is_none() && self.doc.as_ref().is_some_and(Document::is_empty);
+        self.is_unsaved() && !is_nothing
+    }
+
     fn record(&self) -> session::Tab {
         let Some(doc) = &self.doc else {
             return self.record.clone();
@@ -271,6 +277,15 @@ struct Strip {
     end: i32,
     /// The width of the arrows on both sides of it. 0 when all tabs fit.
     arrow: i32,
+}
+
+/// A tab that is shown while the user is asked whether to save it before it closes.
+pub struct Asked {
+    pub id: u64,
+    pub name: String,
+    /// The tab that was active before the question, and where the tabs were.
+    before: u64,
+    tabs_left: i32,
 }
 
 struct Closed {
@@ -1358,7 +1373,6 @@ impl App {
                 self.add_blank();
                 self.activate(self.tabs.len() - 1);
             }
-            Command::CloseTab => self.close(self.active),
             Command::Reopen => self.reopen(),
             Command::NextTab => self.activate((self.active + 1) % self.tabs.len()),
             Command::PreviousTab => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
@@ -1380,7 +1394,7 @@ impl App {
             Command::MoveTabLeft => self.shift_tab(-1),
             Command::MoveTabRight => self.shift_tab(1),
             // These need a dialog, the clipboard or the panel.
-            Command::Open | Command::Save | Command::SaveAs | Command::Exit => {}
+            Command::Open | Command::Save | Command::SaveAs | Command::CloseTab | Command::Exit => {}
             Command::Cut | Command::Copy | Command::Paste => {}
             Command::Find | Command::Replace | Command::FindNext | Command::FindPrevious => {}
             Command::Font | Command::SetDefault | Command::Update => {}
@@ -1677,18 +1691,18 @@ impl App {
         true
     }
 
-    pub fn mouse_up(&mut self, x: i32, y: i32) {
+    /// Gives the part that was clicked. The menu and closing a tab may need an answer of the user,
+    /// and are left to the window.
+    pub fn mouse_up(&mut self, x: i32, y: i32) -> Part {
         self.end_drag();
         let part = self.part_at(x, y);
-        if self.release(part) {
-            match part {
-                Part::CloseTab(tab) => self.close(tab),
-                Part::Add => self.command(Command::New),
-                _ => {}
-            }
+        let clicked = if self.release(part) { part } else { Part::None };
+        if clicked == Part::Add {
+            self.command(Command::New);
         }
         let part = self.part_at(x, y);
         self.hover(part);
+        clicked
     }
 
     // Tabs
@@ -1919,7 +1933,52 @@ impl App {
         self.keep_soon();
     }
 
-    pub fn close(&mut self, tab: usize) {
+    fn place_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.place_of(id).map(|tab| &self.tabs[tab])
+    }
+
+    /// Closes a tab. When its text would be lost, shows it instead, and gives what to ask about.
+    pub fn close_or_ask(&mut self, tab: usize) -> Option<Asked> {
+        self.end_drag();
+        let asked = Asked {
+            id: self.tabs[tab].id,
+            name: self.tabs[tab].name.clone(),
+            before: self.tabs[self.active].id,
+            tabs_left: self.tabs_left,
+        };
+        if tab != self.active && self.tabs[tab].is_unsaved() {
+            // Also reads its text. If that fails, the tab goes, and the user is told.
+            self.activate(tab);
+        }
+        if self.tab(asked.id).is_some_and(Tab::has_text_to_lose) {
+            self.hover(Part::None);
+            return Some(asked);
+        }
+        self.close_asked(asked);
+        None
+    }
+
+    /// Closes the tab of a question, and goes back to the one that was active before it.
+    pub fn close_asked(&mut self, asked: Asked) {
+        // A file that was opened meanwhile stays in front.
+        let is_shown = self.tabs[self.active].id == asked.id;
+        if is_shown
+            && asked.before != asked.id
+            && let Some(before) = self.place_of(asked.before)
+        {
+            self.activate(before);
+            self.tabs_left = asked.tabs_left;
+        }
+        if let Some(tab) = self.place_of(asked.id) {
+            self.close(tab);
+        }
+    }
+
+    fn close(&mut self, tab: usize) {
         self.end_drag();
         let closed = self.tabs.remove(tab);
         if !closed.is_blank() {

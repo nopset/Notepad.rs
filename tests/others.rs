@@ -244,7 +244,11 @@ fn closing_with_something_open() {
     let file = folder.file("file.txt", b"old");
     let dialog = |program: &Program| window_like(program, w!("#32770"));
     type Open<'a> = &'a dyn Fn(&Program);
-    let ways: [(&str, Open); 4] = [
+    let ways: [(&str, Open); 5] = [
+        ("the question about a tab", &|program| {
+            program.post(WM_COMMAND, CLOSE_TAB, 0);
+            wait_for("the question", || dialog(program));
+        }),
         ("the question", &|program| {
             fs::write(&file, "changed by another one").unwrap();
             program.post(WM_COMMAND, SAVE, 0);
@@ -312,8 +316,12 @@ fn a_thousand_tabs() {
     println!("100 tabs shown in {:?}", clock.elapsed());
     shows(&program, "file 601.txt");
     program.text("new ");
-    for _ in 0..30 {
-        program.command(CLOSE_TAB);
+    for n in 601..631 {
+        if n == 601 || n % 2 == 0 {
+            program.close_unsaved(IDNO);
+        } else {
+            program.command(CLOSE_TAB);
+        }
     }
     // The first one in view, and the button to close it.
     program.click(175, 23);
@@ -497,7 +505,7 @@ fn a_computer_without_memory() {
         println!("{expression}: {:.0} MB", memory(&program));
     }
     program.send_to(find, WM_KEYDOWN, VK_ESCAPE.0.into(), 0);
-    program.command(CLOSE_TAB);
+    program.close_unsaved(IDNO);
 
     // One after another, until there is no memory for the next.
     let mut failed = 0;
@@ -597,7 +605,7 @@ fn the_folder_of_the_program_goes_away() {
     program.text("one");
     program.command(NEW);
     program.text("closed");
-    program.command(CLOSE_TAB);
+    program.close_unsaved(IDNO);
     program.command(NEW);
     program.text("two");
     wait_for("the texts", || {
@@ -731,7 +739,11 @@ fn working_while_everything_is_replaced() {
     assert!(fs::read_to_string(&file).unwrap() == text);
     // As closing the tab does, and going to another one.
     replace_all();
-    program.command(CLOSE_TAB);
+    program.post(WM_COMMAND, CLOSE_TAB, 0);
+    moment(300);
+    if window_like(&program, w!("#32770")).is_some() {
+        answer(&program, IDNO);
+    }
     replace_all();
     program.command(REOPEN);
     replace_all();

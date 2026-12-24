@@ -364,6 +364,11 @@ fn command(window: HWND, command: Command) {
         Command::Open => files::open(window),
         Command::Save => files::save(window, false),
         Command::SaveAs => files::save(window, true),
+        Command::CloseTab => {
+            if let Some(tab) = with(|app| app.active) {
+                files::close(window, tab);
+            }
+        }
         Command::Exit => unsafe {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
         },
@@ -434,6 +439,16 @@ fn key(window: HWND, key: VIRTUAL_KEY) -> bool {
         _ => return with(|app| app.key(key, ctrl && !alt, shift)).unwrap_or(false),
     }
     true
+}
+
+/// Another tab may be under the mouse after it. When there was a question, the mouse went to it.
+fn close_with_mouse(window: HWND, tab: usize, l: LPARAM) {
+    if files::close(window, tab) {
+        with(|app| {
+            let part = app.part_at(low(l.0), high(l.0));
+            app.hover(part);
+        });
+    }
 }
 
 /// The part of the window under a point of the screen.
@@ -572,13 +587,14 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             }
             WM_LBUTTONUP => {
                 let _ = ReleaseCapture();
-                let menu = with(|app| {
-                    let menu = app.part_at(low(l.0), high(l.0)) == Part::Menu && app.release(Part::Menu);
-                    app.mouse_up(low(l.0), high(l.0));
-                    menu.then(|| (app.main_menu(), app.bar_height()))
-                });
-                if let Some(Some((rows, y))) = menu {
-                    system::menu(window, 0, y, &rows);
+                match with(|app| app.mouse_up(low(l.0), high(l.0))) {
+                    Some(Part::Menu) => {
+                        if let Some((rows, y)) = with(|app| (app.main_menu(), app.bar_height())) {
+                            system::menu(window, 0, y, &rows);
+                        }
+                    }
+                    Some(Part::CloseTab(tab)) => close_with_mouse(window, tab, l),
+                    _ => {}
                 }
                 Some(0)
             }
@@ -587,13 +603,10 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
                 Some(0)
             }
             WM_MBUTTONUP => {
-                with(|app| {
-                    if let Part::Tab(tab) | Part::CloseTab(tab) = app.part_at(low(l.0), high(l.0)) {
-                        app.close(tab);
-                        let part = app.part_at(low(l.0), high(l.0));
-                        app.hover(part);
-                    }
-                });
+                let part = with(|app| app.part_at(low(l.0), high(l.0)));
+                if let Some(Part::Tab(tab) | Part::CloseTab(tab)) = part {
+                    close_with_mouse(window, tab, l);
+                }
                 Some(0)
             }
             WM_RBUTTONUP => {
@@ -836,7 +849,7 @@ fn handle(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
             // Another start gave files just before: they are opened, instead of being lost.
             WM_CLOSE if GIVEN.with_borrow(|given| !given.is_empty()) => Some(0),
             WM_CLOSE => {
-                // Closing never asks about unsaved text, unless it could not be kept.
+                // Closing the window never asks about unsaved text, unless it could not be kept.
                 if let Some(Err(error)) = with(|app| app.keep_now()) {
                     let question = format!(
                         "The unsaved text could not be kept for the next time.\n\n{error}\n\nClose and lose it?"

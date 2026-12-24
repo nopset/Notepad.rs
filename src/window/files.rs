@@ -19,12 +19,40 @@ pub fn open(window: HWND) {
     with(|app| app.open(&paths));
 }
 
+/// Closes a tab, and asks first when it has text that is not saved. False when there was a question.
+pub fn close(window: HWND, tab: usize) -> bool {
+    let Some(asked) = with(|app| app.close_or_ask(tab)).flatten() else {
+        return true;
+    };
+    match system::ask_to_save(window, &asked.name) {
+        Some(true) => {
+            save_tab(window, asked.id, false);
+            // The user may have given up, or the disk may be full.
+            let is_unsaved = with(|app| app.tab(asked.id).is_none_or(|tab| tab.is_unsaved()));
+            if is_unsaved != Some(false) {
+                return false;
+            }
+        }
+        Some(false) => {}
+        None => return false,
+    }
+    with(|app| app.close_asked(asked));
+    false
+}
+
+/// Saves the active tab.
 pub fn save(window: HWND, ask: bool) {
+    if let Some(id) = with(|app| app.tabs[app.active].id) {
+        save_tab(window, id, ask);
+    }
+}
+
+fn save_tab(window: HWND, id: u64, ask: bool) {
     let now = with(|app| {
-        let tab = &app.tabs[app.active];
-        (tab.id, tab.path.clone(), tab.name.clone(), tab.stamp)
+        let tab = app.tab(id)?;
+        Some((tab.path.clone(), tab.name.clone(), tab.stamp))
     });
-    let Some((id, path, name, stamp)) = now else { return };
+    let Some(Some((path, name, stamp))) = now else { return };
     let path = match path {
         Some(path) if !ask => {
             // Also when there was no file and now there is one.
@@ -41,7 +69,7 @@ pub fn save(window: HWND, ask: bool) {
         },
     };
     let text = with(|app| {
-        let doc = app.tabs.iter().find(|tab| tab.id == id)?.doc.as_ref()?;
+        let doc = app.tab(id)?.doc.as_ref()?;
         Some((doc.text().clone(), doc.revision(), doc.encoding))
     });
     let Some(Some((text, revision, mut encoding))) = text else {

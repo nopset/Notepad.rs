@@ -10,11 +10,14 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
-use windows::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    System::{ProcessStatus::*, Threading::*},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{ProcessStatus::*, Threading::*},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::*,
 };
 
 #[test]
@@ -33,7 +36,7 @@ fn unsaved_text_comes_back_without_questions() {
 
     let program = Program::start(&folder, &[]);
     program.text("!");
-    program.command(CLOSE_TAB);
+    program.close_unsaved(IDNO);
     program.close();
     assert_eq!(folder.kept(), ["ação 😀\r\nsecond", "other!"]);
     let program = Program::start(&folder, &[]);
@@ -41,6 +44,155 @@ fn unsaved_text_comes_back_without_questions() {
     program.text("?");
     program.close();
     assert_eq!(folder.kept(), ["ação 😀\r\nsecond", "other!?"]);
+}
+
+#[test]
+fn closing_a_tab_asks_to_save() {
+    let folder = Folder::new("ask");
+    let file = folder.file("file.txt", b"old");
+    let program = Program::start(&folder, &[&file]);
+    let is_open = |name: &str| title(&program).starts_with(name);
+    program.text("new ");
+    let question = program.close_unsaved(IDCANCEL);
+    assert_eq!(question, "Do you want to save changes to file.txt?");
+    assert!(is_open("file.txt"));
+    // What was undone is as it was saved. The question is about the rest.
+    program.command(UNDO);
+    program.command(CLOSE_TAB);
+    assert!(is_open("Untitled"));
+    program.command(REOPEN);
+    program.text("new ");
+    program.close_unsaved(IDNO);
+    assert_eq!(fs::read(&file).unwrap(), b"old");
+    // It can still be opened again, with its text.
+    program.command(REOPEN);
+    program.text("and ");
+    program.close_unsaved(IDYES);
+    assert!(is_open("Untitled"));
+    assert_eq!(fs::read(&file).unwrap(), b"new and old");
+
+    // Another program changed it, and its text stays: so does the tab.
+    program.command(REOPEN);
+    program.text("mine ");
+    fs::write(&file, "theirs").unwrap();
+    program.post(WM_COMMAND, CLOSE_TAB, 0);
+    answer(&program, IDYES);
+    assert!(answer(&program, IDNO).contains("changed by another program"));
+    program.send(WM_NULL, 0, 0);
+    assert!(is_open("file.txt"));
+    assert_eq!(fs::read(&file).unwrap(), b"theirs");
+    program.close();
+}
+
+#[test]
+fn closing_a_note_asks_for_its_name() {
+    let folder = Folder::new("ask-name");
+    let file = folder.0.join("named.txt");
+    let program = Program::start(&folder, &[]);
+    program.text("a note");
+    let save = |button: MESSAGEBOX_RESULT| {
+        program.post(WM_COMMAND, CLOSE_TAB, 0);
+        assert!(answer(&program, IDYES).contains("Untitled"));
+        let field = || window_like(&program, w!("#32770")).and_then(name_field);
+        let field = wait_for("the dialog to save", field);
+        let name = HSTRING::from(file.as_os_str());
+        unsafe {
+            SendMessageW(field, WM_SETTEXT, None, Some(LPARAM(name.as_ptr() as isize)));
+            let dialog = window_like(&program, w!("#32770")).unwrap();
+            PostMessageW(Some(dialog), WM_COMMAND, WPARAM(button.0 as usize), LPARAM(0)).unwrap();
+        }
+        wait_for("the end of the dialog", || {
+            window_like(&program, w!("#32770")).is_none().then_some(())
+        });
+        program.send(WM_NULL, 0, 0);
+    };
+    save(IDCANCEL);
+    program.text("!");
+    assert!(!file.exists());
+    save(IDOK);
+    wait_for("the file", || (fs::read(&file).ok()? == b"a note!").then_some(()));
+    program.close();
+    assert!(folder.kept().is_empty());
+}
+
+#[test]
+fn closing_a_tab_with_nothing_to_lose_does_not_ask() {
+    let folder = Folder::new("ask-nothing");
+    let file = folder.file("file.txt", b"text");
+    let new = folder.0.join("new.txt");
+    // A name without a file yet, and nothing was written.
+    let program = Program::start(&folder, &[&file, &new]);
+    assert!(title(&program).starts_with("new.txt"));
+    program.command(CLOSE_TAB);
+    assert!(title(&program).starts_with("file.txt"));
+    program.text("saved ");
+    program.command(SAVE);
+    program.command(CLOSE_TAB);
+    // A note that was emptied.
+    program.text("a");
+    program.key(VK_BACK);
+    program.command(CLOSE_TAB);
+    program.command(CLOSE_TAB);
+    // All the text of a file is something to lose.
+    program.command(REOPEN);
+    program.command(SELECT_ALL);
+    program.key(VK_DELETE);
+    program.close_unsaved(IDNO);
+    program.close();
+    assert_eq!(fs::read(&file).unwrap(), b"saved text");
+    assert!(!new.exists());
+}
+
+/// The tab that the question is about is in view meanwhile, also when it was not read yet.
+#[test]
+fn closing_another_tab_shows_it_while_asking() {
+    let folder = Folder::new("ask-other");
+    let files = ["a", "b", "c"].map(|name| folder.file(name, name.as_bytes()));
+    let program = Program::start(&folder, &[&files[0], &files[1], &files[2]]);
+    for _ in &files {
+        program.text("1");
+        program.command(NEXT_TAB);
+    }
+    program.close();
+
+    let program = Program::start(&folder, &[]);
+    let shows = |name: &str| wait_for(name, || title(&program).starts_with(name).then_some(()));
+    shows("c - ");
+    // The first two of three tabs, which are 170 pixels wide from 48 on.
+    let at = |x: isize| 25 << 16 | x;
+    program.post(WM_MBUTTONUP, 0, at(100));
+    shows("a - ");
+    assert!(answer(&program, IDYES).contains("changes to a?"));
+    shows("c - ");
+    assert_eq!(fs::read(&files[0]).unwrap(), b"1a");
+    program.check_picture("after the question");
+    // Now with the cross, which is at the end of the tab.
+    for button in [IDCANCEL, IDNO] {
+        program.command(NEXT_TAB);
+        while !title(&program).starts_with("c - ") {
+            program.command(NEXT_TAB);
+        }
+        program.post(WM_LBUTTONDOWN, 0, at(48 + 170 - 17));
+        program.post(WM_LBUTTONUP, 0, at(48 + 170 - 17));
+        shows("b - ");
+        answer(&program, button);
+        program.send(WM_NULL, 0, 0);
+        shows(if button == IDCANCEL { "b - " } else { "c - " });
+        program.check_picture("after the question with the cross");
+    }
+    // A file that comes during the question stays in front.
+    program.post(WM_COMMAND, CLOSE_TAB, 0);
+    wait_for("the question", || window_like(&program, w!("#32770")));
+    give(&folder, &[&files[0]]);
+    shows("a - ");
+    assert!(answer(&program, IDYES).contains("changes to c?"));
+    wait_for("the file", || (fs::read(&files[2]).unwrap() == b"1c").then_some(()));
+    program.send(WM_NULL, 0, 0);
+    shows("a - ");
+    program.close();
+    assert_eq!(fs::read(&files[1]).unwrap(), b"b");
+    // The one that was not saved can still be opened again.
+    assert_eq!(folder.kept(), ["1b"]);
 }
 
 #[test]
@@ -428,7 +580,7 @@ fn speed() {
         let size = size_of_val(&memory) as u32;
         unsafe { GetProcessMemoryInfo(program.process, (&raw mut memory).cast(), size).unwrap() };
         println!("{name}: {:.1} MB", memory.PrivateUsage as f64 / 1048576.0);
-        program.command(CLOSE_TAB);
+        program.close_unsaved(IDNO);
         program.close();
     }
 }

@@ -42,6 +42,7 @@ fn shortcuts_of_the_text() {
     program.stroke(CTRL, VK_T);
     program.type_keys("second");
     program.stroke(CTRL, VK_W);
+    assert!(answer(&program, IDNO).starts_with("Do you want to save"));
     program.stroke(CTRL_SHIFT, VK_T);
     program.stroke(&[], VK_X);
     program.stroke(CTRL, VK_TAB);
@@ -370,7 +371,8 @@ fn updates_are_looked_for_when_asked() {
     let folder = Folder::new("update");
     let page = folder.0.join("data/page");
     let program = Program::start_with(&folder, &[], &[("NOTEPAD_RS_LATEST", &address)]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // The page is a file in the folder of the program, which is there a second after the start.
+    wait_for("the folder", || page.parent()?.exists().then_some(()));
     assert_eq!(ASKED.load(Ordering::SeqCst), 0);
     program.command(UPDATE);
     program.command(UPDATE);

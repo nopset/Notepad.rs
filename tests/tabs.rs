@@ -260,7 +260,9 @@ fn sorted_as_a_list(seed: u32) {
             }
             2 if count > 2 => {
                 let tab = random.below(count);
-                program.mouse(WM_MBUTTONUP, place(tab).0, 25);
+                program.post(WM_MBUTTONUP, 0, (25 << 16 | place(tab).0) as isize);
+                assert!(answer(&program, IDNO).starts_with("Do you want to save"));
+                program.send(WM_NULL, 0, 0);
                 names.remove(tab);
                 active -= usize::from(tab < active);
                 active = active.min(names.len() - 1);

@@ -140,7 +140,7 @@ fn unsaved_and_closed() {
     program.text("a");
     moment(500);
     check("unsaved", &program, LARGE, LARGE);
-    program.command(CLOSE_TAB);
+    program.close_unsaved(IDNO);
     // A long text goes to the disk after some seconds, and only then out of memory.
     for _ in 0..40 {
         if memory(&program)[0] > SMALL {
@@ -236,7 +236,7 @@ fn many_tabs() {
     }
     check("500 tabs", &program, SMALL, SMALL);
     for _ in 0..500 {
-        program.command(CLOSE_TAB);
+        program.close_unsaved(IDNO);
     }
     moment(1500);
     check("500 tabs closed", &program, SMALL, SMALL);

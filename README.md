@@ -13,7 +13,7 @@ yet: if Windows warns you, click **More info**, then **Run anyway**.
 ## Features
 
 - Tabs
-- Unsaved text is kept when you close the window
+- Closing the window keeps unsaved text for next time. Closing a tab asks if you want to save it
 - Find and replace, with regular expressions
 - Word wrap, zoom and any installed font
 - Light and dark theme, following Windows
